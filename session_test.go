@@ -54,6 +54,11 @@ func TestPreparePreloginFields(t *testing.T) {
 	}
 
 	assert.Equal(t, []byte{1}, fields[preloginFEDAUTHREQUIRED], "preloginFEDAUTHREQUIRED")
+	v := getDriverVersion(driverVersion)
+	assert.Equal(t, byte(v>>24), fields[preloginVERSION][0], "preloginVERSION (major)")
+	assert.Equal(t, byte(v>>16), fields[preloginVERSION][1], "preloginVERSION (minor)")
+	assert.Equal(t, byte(v>>8), fields[preloginVERSION][2], "preloginVERSION (minor)")
+	assert.Equal(t, byte(v), fields[preloginVERSION][3], "preloginVERSION (rev)")
 }
 
 func TestLog(t *testing.T) {
