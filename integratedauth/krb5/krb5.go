@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -156,9 +157,10 @@ func readKrb5Config(cfg msdsn.Config) (*krb5Login, error) {
 		}
 	}
 
-	// We fall back to the environment variable if set, but it will be ignored for login if login.KeytabFile is set
+	// We fall back to the default credential cache: KRB5CCNAME, then default_ccache_name of the config, such as KCM:
+	// on RHEL. It will be ignored for login if login.KeytabFile is set
 	if len(login.CredCacheFile) == 0 {
-		login.CredCacheFile = os.Getenv("KRB5CCNAME")
+		login.CredCacheFile = defaults.CCacheName()
 	}
 
 	// read optional parameters
@@ -226,13 +228,30 @@ func validateKrb5LoginParams(krbLoginParams *krb5Login) error {
 		if ok, err := fileExists(krbLoginParams.Krb5ConfigFile, ErrKrb5ConfigFileDoesNotExist); !ok {
 			return err
 		}
-		if ok, err := fileExists(krbLoginParams.CredCacheFile, ErrCredCacheFileDoesNotExist); !ok {
-			return err
+		// A file cache must exist. Other types, e.g., KCM:, are resolved when the client is created.
+		if path, ok := credCacheFilePath(krbLoginParams.CredCacheFile); ok {
+			if ok, err := fileExists(path, ErrCredCacheFileDoesNotExist); !ok {
+				return err
+			}
 		}
 		krbLoginParams.loginMethod = cachedCredentialsFile
 		return nil
 	default:
 		return ErrRequiredParametersMissing
+	}
+}
+
+// credCacheFilePath returns the file path of a credential cache name, as credentials.ResolveCCache parses it: FILE:path
+// or a path is a file. It returns false for other cache types, e.g., KCM:.
+func credCacheFilePath(name string) (string, bool) {
+	typ, residual, ok := strings.Cut(name, ":")
+	switch {
+	case !ok || filepath.IsAbs(name):
+		return name, true
+	case typ == "FILE":
+		return residual, true
+	default:
+		return "", false
 	}
 }
 
@@ -356,9 +375,9 @@ func clientFromKeytab(krb5Login *krb5Login, cfg *config.Config) (*client.Client,
 	return client.NewWithKeytab(krb5Login.UserName, krb5Login.Realm, kt, cfg, client.DisablePAFXFAST(true)), nil
 }
 
-// loads credential cache file specified in credCacheFile parameter and creates a client
+// loads the credential cache named in credCacheFile, e.g., FILE:path, a path or KCM:, and creates a client
 func clientFromCredentialCache(krb5Login *krb5Login, cfg *config.Config) (*client.Client, error) {
-	cache, err := credentials.LoadCCache(krb5Login.CredCacheFile)
+	cache, err := credentials.ResolveCCache(krb5Login.CredCacheFile, cfg)
 	if err != nil {
 		return nil, err
 	}
