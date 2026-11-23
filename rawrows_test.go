@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/golang-sql/sqlexp"
 	"github.com/microsoft/go-mssqldb/aecmk"
 	"github.com/microsoft/go-mssqldb/internal/cp"
 	"github.com/microsoft/go-mssqldb/internal/github.com/swisscom/mssql-always-encrypted/pkg/algorithms"
@@ -357,6 +358,25 @@ func TestCheckNamedValueRawRows(t *testing.T) {
 	}
 	if c.outs.raw == nil || c.outs.raw.handler != h {
 		t.Fatal("handler not recorded for the query")
+	}
+}
+
+func TestExecRejectsRawRows(t *testing.T) {
+	c := &Conn{connectionGood: true}
+	c.outs.raw = &rawReader{handler: &recordingHandler{}}
+	s := &Stmt{c: c}
+	if _, err := s.exec(context.Background(), nil); err != ErrRawRowsExec {
+		t.Fatalf("err = %v, want ErrRawRowsExec", err)
+	}
+}
+
+func TestQueryRejectsRawRowsWithReturnMessage(t *testing.T) {
+	c := &Conn{connectionGood: true}
+	c.outs.raw = &rawReader{handler: &recordingHandler{}}
+	c.outs.msgq = &sqlexp.ReturnMessage{}
+	s := &Stmt{c: c}
+	if _, err := s.queryContext(context.Background(), nil); err != ErrRawRowsReturnMessage {
+		t.Fatalf("err = %v, want ErrRawRowsReturnMessage", err)
 	}
 }
 

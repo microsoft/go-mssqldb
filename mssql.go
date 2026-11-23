@@ -775,6 +775,11 @@ func (s *Stmt) queryContext(ctx context.Context, args []namedValue) (rows driver
 	if !s.c.connectionGood {
 		return nil, driver.ErrBadConn
 	}
+	if s.c.outs.raw != nil && s.c.outs.msgq != nil {
+		// Rowsq reads the response through the message queue and does not
+		// stop a handler partway through the rows.
+		return nil, ErrRawRowsReturnMessage
+	}
 	if s.doEncryption() && len(args) > 0 {
 		args, err = s.encryptArgs(ctx, args)
 	}
@@ -847,6 +852,11 @@ func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
 func (s *Stmt) exec(ctx context.Context, args []namedValue) (res driver.Result, err error) {
 	if !s.c.connectionGood {
 		return nil, driver.ErrBadConn
+	}
+	if s.c.outs.raw != nil {
+		// Exec stops at its first error without draining the response, so it
+		// cannot stop a handler partway through the rows.
+		return nil, ErrRawRowsExec
 	}
 	if s.doEncryption() && len(args) > 0 {
 		args, err = s.encryptArgs(ctx, args)
