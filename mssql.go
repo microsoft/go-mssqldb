@@ -257,6 +257,7 @@ type outputs struct {
 	params       map[string]interface{}
 	returnStatus *ReturnStatus
 	msgq         *sqlexp.ReturnMessage
+	raw          *rawReader
 }
 
 // IsValid satisfies the driver.Validator interface.

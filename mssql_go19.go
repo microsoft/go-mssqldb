@@ -154,6 +154,12 @@ func (c *Conn) CheckNamedValue(nv *driver.NamedValue) error {
 		sqlexp.ReturnMessageInit(v)
 		c.outs.msgq = v
 		return driver.ErrRemoveArgument
+	case RawRows:
+		if v.Handler == nil {
+			return errors.New("mssql: RawRows requires a Handler")
+		}
+		c.outs.raw = &rawReader{handler: v.Handler}
+		return driver.ErrRemoveArgument
 	default:
 		var err error
 		nv.Value, err = convertInputParameter(nv.Value)

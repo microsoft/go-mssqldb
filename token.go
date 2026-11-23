@@ -1131,12 +1131,25 @@ func processSingleResponse(ctx context.Context, sess *tdsSession, ch chan tokenS
 		case tokenColMetadata:
 			columns = parseColMetadata72(sess.buf, sess)
 			ch <- columns
+			if outs.raw != nil {
+				// After the columns, so the query returns Rows and the error
+				// reaches Rows.Next, whose Close cancels and drains the rest.
+				if err := outs.raw.columns(columns, sess.encoding); err != nil {
+					ch <- err
+				}
+			}
 			colsReceived = true
 			if outs.msgq != nil {
 				_ = sqlexp.ReturnMessageEnqueue(ctx, outs.msgq, sqlexp.MsgNext{})
 			}
 
 		case tokenRow:
+			if outs.raw != nil {
+				if !outs.raw.deliver(ctx, sess, columns, false, ch) {
+					return
+				}
+				continue
+			}
 			row := make([]interface{}, len(columns))
 			err = parseRow(ctx, sess.buf, sess, columns, row)
 			if err != nil {
@@ -1145,6 +1158,12 @@ func processSingleResponse(ctx context.Context, sess *tdsSession, ch chan tokenS
 			}
 			ch <- row
 		case tokenNbcRow:
+			if outs.raw != nil {
+				if !outs.raw.deliver(ctx, sess, columns, true, ch) {
+					return
+				}
+				continue
+			}
 			row := make([]interface{}, len(columns))
 			err = parseNbcRow(ctx, sess.buf, sess, columns, row)
 			if err != nil {
