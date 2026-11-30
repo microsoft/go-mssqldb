@@ -1,0 +1,453 @@
+package mssql
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"testing"
+)
+
+func TestTVPStreamMatchesSlice(t *testing.T) {
+	type row struct {
+		ID      int64  `tvp:"@identity"`
+		Skip    string `tvp:"-"`
+		Count   int32
+		Enabled bool
+		Text    string
+		Data    []byte
+		Null    sql.NullString
+		Guid    UniqueIdentifier
+	}
+	for _, guidConversion := range []bool{false, true} {
+		for _, rows := range [][]row{
+			{},
+			{
+				{Count: -42, Enabled: true, Text: "abc世界𐐀", Data: []byte{1, 2}, Guid: UniqueIdentifier{1, 2, 3}},
+				{Text: "\xff", Data: []byte{}, Null: sql.NullString{String: "value", Valid: true}},
+				{},
+			},
+		} {
+			stmt := &Stmt{c: &Conn{sess: &tdsSession{}}}
+			stmt.c.sess.encoding.GuidConversion = guidConversion
+			buffered, err := stmt.makeParam(TVP{TypeName: "dbo.Sample", Value: rows})
+			if err != nil {
+				t.Fatal(err)
+			}
+			streamed, err := stmt.makeParam(NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+				for _, row := range rows {
+					if !yield(row, nil) {
+						return
+					}
+				}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := bytes.NewBuffer(streamed.buffer)
+			if err := streamed.tvp.writeRows(t.Context(), buf, stmt.c.sess.encoding); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), buffered.buffer) {
+				t.Fatalf("streamed %x, buffered %x", buf.Bytes(), buffered.buffer)
+			}
+		}
+	}
+}
+
+func TestTVPStreamValidation(t *testing.T) {
+	type row struct{ Number int32 }
+	stmt := &Stmt{c: &Conn{sess: &tdsSession{}}}
+	unexpectedCall := func(func(row, error) bool) { t.Fatal("source invoked during parameter preparation") }
+	for _, tvp := range []TVP{
+		NewTVPStream[row]("dbo.Sample", nil),
+		NewTVPStream("", unexpectedCall),
+		NewTVPStream("db.dbo.Sample", unexpectedCall),
+		NewTVPStream("dbo.Sample", func(func(*row, error) bool) { t.Fatal("invalid source invoked") }),
+		NewTVPStream("dbo.Sample", func(func(struct{ hidden int }, error) bool) { t.Fatal("invalid source invoked") }),
+	} {
+		if _, err := stmt.makeParam(tvp); err == nil {
+			t.Errorf("accepted invalid TVP %q", tvp.TypeName)
+		}
+	}
+
+	args := []namedValue{{Ordinal: 1, Value: NewTVPStream("[dbo].[a]]b.c]", unexpectedCall)}}
+	decl, err := stmt.buildParametersForColumnEncryption(args)
+	if err != nil || decl != "@p1 [dbo].[a]]b.c] READONLY" {
+		t.Fatalf("declaration = %q, err = %v", decl, err)
+	}
+}
+
+type nullDefaultTVPCell struct{ Valid bool }
+
+func (v nullDefaultTVPCell) Value() (driver.Value, error) {
+	if v.Valid {
+		return "value", nil
+	}
+	return nil, nil
+}
+
+func TestTVPStreamRequiresStableColumnTypes(t *testing.T) {
+	var sourceCalls int
+	type interfaceRow struct{ Cell any }
+	type identityRow struct {
+		Cell any `tvp:"@identity"`
+	}
+	type valuerRow struct{ Cell nullDefaultTVPCell }
+	for _, tc := range []struct {
+		name string
+		tvp  TVP
+	}{
+		{"interface", NewTVPStream("dbo.Sample", func(yield func(interfaceRow, error) bool) {
+			sourceCalls++
+			yield(interfaceRow{Cell: "value"}, nil)
+		})},
+		{"interface identity column", NewTVPStream("dbo.Sample", func(yield func(identityRow, error) bool) {
+			sourceCalls++
+			yield(identityRow{}, nil)
+		})},
+		{"valuer with untyped NULL default", NewTVPStream("dbo.Sample", func(yield func(valuerRow, error) bool) {
+			sourceCalls++
+			yield(valuerRow{Cell: nullDefaultTVPCell{Valid: true}}, nil)
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sourceCalls = 0
+			transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(0))}
+			buf := newTdsBuffer(512, transport)
+			defer buf.bufClose()
+			conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+			stmt := &Stmt{c: conn, query: "dbo.Consume"}
+			_, err := stmt.ExecContext(t.Context(), []driver.NamedValue{{Value: tc.tvp}})
+			_, writes := transport.counts()
+			if err == nil || !strings.Contains(err.Error(), "Cell") || sourceCalls != 0 || writes != 0 || !conn.IsValid() {
+				t.Fatalf("got err %v, %d source calls, %d writes, connection valid %v", err, sourceCalls, writes, conn.IsValid())
+			}
+		})
+	}
+}
+
+func TestTVPStreamRPCArguments(t *testing.T) {
+	type row struct{ Value []byte }
+	run := func(first, second TVP) []byte {
+		t.Helper()
+		transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(0))}
+		buf := newTdsBuffer(512, transport)
+		defer buf.bufClose()
+		stmt := &Stmt{c: &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}, query: "dbo.Consume"}
+		if _, err := stmt.ExecContext(t.Context(), []driver.NamedValue{
+			{Name: "first", Value: first},
+			{Name: "second", Value: second},
+			{Name: "suffix", Value: "end"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return transport.writes.Bytes()
+	}
+	values := []row{{bytes.Repeat([]byte{1}, 1_000)}, {bytes.Repeat([]byte{2}, 1_000)}}
+	stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+		data := make([]byte, 1_000)
+		for _, value := range values {
+			copy(data, value.Value)
+			if !yield(row{data}, nil) {
+				return
+			}
+		}
+	})
+	empty := NewTVPStream("dbo.Sample", func(func(row, error) bool) {})
+	if wire := run(stream, empty); !bytes.Equal(wire, run(
+		TVP{TypeName: "dbo.Sample", Value: values},
+		TVP{TypeName: "dbo.Sample", Value: []row{}},
+	)) {
+		t.Fatal("RPC changed when using streamed arguments")
+	}
+}
+
+func TestTVPStreamProducerError(t *testing.T) {
+	type row struct{ Value []byte }
+	for _, tc := range []struct {
+		name   string
+		status uint16
+		size   int
+		valid  bool
+	}{
+		{"before write", doneError, 0, true},
+		{"after write", doneError, 150_000, true},
+		{"unexpected reply", 0, 2_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The large case wraps the packet sequence number before the error.
+			reply := append(makeDoneReplyPacket(tc.status), makeDoneReplyPacket(0)...)
+			if tc.size == 0 {
+				reply = makeDoneReplyPacket(0)
+			}
+			transport := &countingTransport{reader: bytes.NewReader(reply)}
+			buf := newTdsBuffer(512, transport)
+			t.Cleanup(buf.bufClose)
+			conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true, resetSession: true}
+			stmt := &Stmt{c: conn, query: "dbo.Consume"}
+			sourceErr := errors.New("source failure")
+			stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+				if tc.size > 0 && !yield(row{make([]byte, tc.size)}, nil) {
+					t.Fatal("driver stopped before source error")
+				}
+				_, writes := transport.counts()
+				if (writes > 0) != (tc.size > 0) {
+					t.Fatalf("got %d writes during iteration", writes)
+				}
+				if yield(row{}, sourceErr) {
+					t.Fatal("iterator continued after error")
+				}
+			})
+			_, err := stmt.ExecContext(context.Background(), []driver.NamedValue{{Value: stream}})
+			if !errors.Is(err, sourceErr) || errors.Is(err, driver.ErrBadConn) {
+				t.Fatalf("got %v, want source error without retry", err)
+			}
+			if conn.IsValid() != tc.valid {
+				t.Fatalf("connection valid = %v", conn.IsValid())
+			}
+			wire := transport.writes.Bytes()
+			if tc.size == 0 {
+				if len(wire) != 0 || !conn.resetSession {
+					t.Fatal("local abort sent bytes or lost session reset")
+				}
+			} else if len(wire) < 8 || wire[len(wire)-7] != 0x03 {
+				t.Fatal("missing IGNORE|EOM trailer")
+			}
+			if tc.valid {
+				if _, err := stmt.ExecContext(t.Context(), nil); err != nil {
+					t.Fatalf("connection reuse: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestTVPStreamAbortReply(t *testing.T) {
+	packet := func(typ packetType, status byte, seq byte, payload []byte) []byte {
+		p := make([]byte, headerSize+len(payload))
+		p[0], p[1], p[6] = byte(typ), status, seq
+		binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+		copy(p[headerSize:], payload)
+		return p
+	}
+	done := makeDoneReplyPacket(doneError | doneInxact)[headerSize:]
+	doneProc := bytes.Clone(done)
+	doneProc[0] = byte(tokenDoneProc)
+	rollback := append([]byte{byte(tokenEnvChange), 3, 0, envTypRollbackTran, 0, 0}, done...)
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+		valid bool
+	}{
+		{"final DONE_ERROR", packet(packReply, 1, 1, done), true},
+		{"split DONE_ERROR", append(packet(packReply, 0, 1, done[:5]), packet(packReply, 1, 2, done[5:])...), true},
+		{"DONEPROC", packet(packReply, 1, 1, doneProc), false},
+		{"missing EOM", packet(packReply, 2, 1, done), false},
+		{"rollback before DONE", packet(packReply, 1, 1, rollback), false},
+		{"trailing token", packet(packReply, 1, 1, append(bytes.Clone(done), byte(tokenDone))), false},
+		{"wrong continuation type", append(packet(packReply, 0, 1, done[:5]), packet(packRPCRequest, 1, 2, done[5:])...), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &countingTransport{reader: bytes.NewReader(tc.reply)}
+			buf := newTdsBuffer(512, transport)
+			defer buf.bufClose()
+			buf.BeginPacket(packRPCRequest, false)
+			conn := &Conn{sess: &tdsSession{buf: buf, tranid: 42}, connectionGood: true, inTransaction: true}
+			err := conn.abortStreamingRPC(t.Context())
+			if (err == nil) != tc.valid || conn.IsValid() != tc.valid || conn.sess.tranid != 42 {
+				t.Fatalf("got err %v, connection valid %v, transaction descriptor %d", err, conn.IsValid(), conn.sess.tranid)
+			}
+		})
+	}
+}
+
+type writeNotifyingConn struct {
+	net.Conn
+	started chan struct{}
+}
+
+func (c writeNotifyingConn) Write(p []byte) (int, error) {
+	close(c.started)
+	return c.Conn.Write(p)
+}
+
+func TestTVPStreamCancellationDuringWrite(t *testing.T) {
+	type row struct{ Data []byte }
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	started := make(chan struct{})
+	buf := newTdsBuffer(512, writeNotifyingConn{Conn: client, started: started})
+	defer buf.bufClose()
+	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+	stmt := &Stmt{c: conn, query: "dbo.Consume"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+		yield(row{make([]byte, 2_048)}, nil)
+	})
+	_, err := stmt.ExecContext(ctx, []driver.NamedValue{{Value: stream}})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, driver.ErrBadConn) || conn.IsValid() {
+		t.Fatalf("canceled write returned %v, connection valid = %v", err, conn.IsValid())
+	}
+}
+
+func TestTVPStreamCancellationBetweenWrites(t *testing.T) {
+	type row struct{ Data []byte }
+	transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(doneError))}
+	buf := newTdsBuffer(512, transport)
+	t.Cleanup(buf.bufClose)
+	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+	stmt := &Stmt{c: conn, query: "dbo.Consume"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+		if !yield(row{make([]byte, 2_048)}, nil) {
+			t.Fatal("unexpected stop")
+		}
+		cancel()
+	})
+	_, err := stmt.QueryContext(ctx, []driver.NamedValue{{Value: stream}})
+	if !errors.Is(err, context.Canceled) || !conn.IsValid() {
+		t.Fatalf("between-write cancellation returned %v, connection valid = %v", err, conn.IsValid())
+	}
+	if wire := transport.writes.Bytes(); len(wire) < 8 || wire[len(wire)-7] != 0x03 {
+		t.Fatal("missing IGNORE|EOM trailer")
+	}
+}
+
+type shortWriteTransport struct{ discardRWC }
+
+func (shortWriteTransport) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestTVPStreamShortWrite(t *testing.T) {
+	type row struct{ Data []byte }
+	buf := newTdsBuffer(512, shortWriteTransport{})
+	t.Cleanup(buf.bufClose)
+	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+	stmt := &Stmt{c: conn, query: "dbo.Consume"}
+	stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+		yield(row{make([]byte, 2_048)}, nil)
+	})
+	_, err := stmt.ExecContext(t.Context(), []driver.NamedValue{{Value: stream}})
+	if !errors.Is(err, io.ErrShortWrite) || errors.Is(err, driver.ErrBadConn) || conn.IsValid() {
+		t.Fatalf("short write returned %v, connection valid = %v", err, conn.IsValid())
+	}
+}
+
+func TestTVPStreamSourceBadConn(t *testing.T) {
+	type row struct{ Number int32 }
+	buf := newTdsBuffer(512, discardRWC{})
+	t.Cleanup(buf.bufClose)
+	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+	stmt := &Stmt{c: conn, query: "dbo.Consume"}
+	stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+		yield(row{}, fmt.Errorf("reading source: %w", driver.ErrBadConn))
+	})
+	_, err := stmt.ExecContext(t.Context(), []driver.NamedValue{{Value: stream}})
+	if err == nil || errors.Is(err, driver.ErrBadConn) || !conn.IsValid() {
+		t.Fatalf("source error returned %v, connection valid = %v", err, conn.IsValid())
+	}
+}
+
+type bufferedTVPTestConnector struct {
+	connections int
+	writes      int
+}
+
+func (c *bufferedTVPTestConnector) Connect(context.Context) (driver.Conn, error) {
+	c.connections++
+	transport := &countingTransport{
+		reader:  bytes.NewReader(makeDoneReplyPacket(0)),
+		onWrite: func() { c.writes++ },
+	}
+	return &Conn{sess: &tdsSession{buf: newTdsBuffer(512, transport)}, connectionGood: true}, nil
+}
+
+func (*bufferedTVPTestConnector) Driver() driver.Driver { return &Driver{} }
+
+type failingBufferedTVPCell struct{ calls *int }
+
+func (v failingBufferedTVPCell) Value() (driver.Value, error) {
+	if v.calls != nil {
+		(*v.calls)++
+		if *v.calls == 1 {
+			return nil, driver.ErrBadConn
+		}
+	}
+	return int64(1), nil
+}
+
+func TestBufferedTVPCellErrorDoesNotRetry(t *testing.T) {
+	connector := &bufferedTVPTestConnector{}
+	db := sql.OpenDB(connector)
+	defer db.Close()
+	var calls int
+	rows := []struct{ Cell failingBufferedTVPCell }{{Cell: failingBufferedTVPCell{calls: &calls}}}
+	_, err := db.ExecContext(t.Context(), "dbo.Consume", TVP{TypeName: "dbo.Sample", Value: rows})
+	const want = "failed to make tvp parameter row col: driver: bad connection"
+	if err == nil || err.Error() != want || errors.Is(err, driver.ErrBadConn) {
+		t.Errorf("got %v, want %q without retry", err, want)
+	}
+	if calls != 1 || connector.connections != 1 || connector.writes != 0 {
+		t.Errorf("got %d Valuer calls, %d connections and %d writes", calls, connector.connections, connector.writes)
+	}
+}
+
+func BenchmarkSendTVP(b *testing.B) {
+	type row struct {
+		Number int32
+		Active bool
+		Text   string
+		Data   []byte
+	}
+	item := row{42, true, "Saskatoon 𐐀", []byte("payload")}
+	for _, count := range []int{100, 10_000} {
+		b.Run(fmt.Sprintf("Stream/%d", count), func(b *testing.B) {
+			stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+				for range count {
+					if !yield(item, nil) {
+						return
+					}
+				}
+			})
+			benchmarkSendTVP(b, stream)
+		})
+		b.Run(fmt.Sprintf("Slice/%d", count), func(b *testing.B) {
+			rows := make([]row, count)
+			for i := range rows {
+				rows[i] = item
+			}
+			benchmarkSendTVP(b, TVP{TypeName: "dbo.Sample", Value: rows})
+		})
+	}
+}
+
+func benchmarkSendTVP(b *testing.B, tvp TVP) {
+	b.Helper()
+	b.ReportAllocs()
+	buf := newTdsBuffer(defaultPacketSize, discardRWC{})
+	defer buf.bufClose()
+	stmt := &Stmt{c: &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}, query: "dbo.Consume"}
+	args := []namedValue{{Name: "rows", Value: tvp}}
+	for b.Loop() {
+		if err := stmt.sendQuery(context.Background(), args); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

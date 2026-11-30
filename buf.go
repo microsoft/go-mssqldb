@@ -45,6 +45,8 @@ type tdsBuffer struct {
 	wpos        int
 	wPacketSeq  byte
 	wPacketType packetType
+	// packetWriter is scoped to a streaming RPC send.
+	packetWriter func([]byte) (int, error)
 
 	// Read fields.
 	rbuf        []byte
@@ -89,7 +91,12 @@ func (w *tdsBuffer) flush() (err error) {
 	w.wbuf[6] = w.wPacketSeq
 
 	// Write packet into underlying transport.
-	if _, err = w.transport.Write(w.wbuf[:w.wpos]); err != nil {
+	if w.packetWriter != nil {
+		if _, err = w.packetWriter(w.wbuf[:w.wpos]); err != nil {
+			return err
+		}
+		w.wbuf[1] &^= 0x08 // RESETCONNECTION is carried on the first packet only.
+	} else if _, err = w.transport.Write(w.wbuf[:w.wpos]); err != nil {
 		return err
 	}
 	// It is possible to create a whole new buffer after a flush.

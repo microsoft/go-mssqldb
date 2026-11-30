@@ -1,6 +1,7 @@
 package mssql
 
 import (
+	"context"
 	"encoding/binary"
 
 	"github.com/microsoft/go-mssqldb/msdsn"
@@ -25,6 +26,7 @@ type param struct {
 	buffer     []byte
 	tiOriginal typeInfo
 	cipherInfo []byte
+	tvp        *tvpStreamParam
 }
 
 // Most of these are not used, but are left here for reference.
@@ -47,9 +49,15 @@ var (
 )
 
 // http://msdn.microsoft.com/en-us/library/dd357576.aspx
-func sendRpc(buf *tdsBuffer, headers []headerStruct, proc procId, flags uint16, params []param, resetSession bool, encoding msdsn.EncodeParameters) (err error) {
+func sendRpc(buf *tdsBuffer, headers []headerStruct, proc procId, flags uint16, params []param, resetSession bool, encoding msdsn.EncodeParameters) error {
+	return sendRPCContext(context.Background(), buf, headers, proc, flags, params, resetSession, encoding)
+}
+
+func sendRPCContext(ctx context.Context, buf *tdsBuffer, headers []headerStruct, proc procId, flags uint16, params []param, resetSession bool, encoding msdsn.EncodeParameters) (err error) {
 	buf.BeginPacket(packRPCRequest, resetSession)
-	writeAllHeaders(buf, headers)
+	if err = writeAllHeaders(buf, headers); err != nil {
+		return
+	}
 	if len(proc.name) == 0 {
 		var idswitch uint16 = 0xffff
 		err = binary.Write(buf, binary.LittleEndian, &idswitch)
@@ -70,7 +78,8 @@ func sendRpc(buf *tdsBuffer, headers []headerStruct, proc procId, flags uint16, 
 	if err != nil {
 		return
 	}
-	for _, param := range params {
+	for i := range params {
+		param := &params[i]
 		if err = writeBVarChar(buf, param.Name); err != nil {
 			return
 		}
@@ -84,6 +93,11 @@ func sendRpc(buf *tdsBuffer, headers []headerStruct, proc procId, flags uint16, 
 		err = param.ti.Writer(buf, param.ti, param.buffer, encoding)
 		if err != nil {
 			return
+		}
+		if param.tvp != nil {
+			if err = param.tvp.writeRows(ctx, buf, encoding); err != nil {
+				return
+			}
 		}
 		if (param.Flags & fEncrypted) == fEncrypted {
 			err = writeTypeInfo(buf, &param.tiOriginal, false, encoding)
