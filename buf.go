@@ -9,6 +9,8 @@ import (
 
 type packetType uint8
 
+const packetStatusEOM = 0x01
+
 type header struct {
 	PacketType packetType
 	Status     uint8
@@ -30,21 +32,26 @@ var bufpool = sync.Pool{
 
 // tdsBuffer reads and writes TDS packets of data to the transport.
 // The write and read buffers are separate to make sending attn signals
-// possible without locks. Currently attn signals are only sent during
-// reads, not writes.
+// possible without locks. An attention sent after a failed write starts
+// a new message using the write buffer.
 type tdsBuffer struct {
-	transport io.ReadWriteCloser
+	transport          io.ReadWriteCloser
+	transportCloseOnce sync.Once
+	transportCloseErr  error
 
 	packetSize int
 
 	// bufClose is responsible for returning the buffer back to the pool
-	bufClose func()
+	bufClose          func()
+	releaseBufferOnce sync.Once
 
 	// Write fields.
 	wbuf        []byte
 	wpos        int
 	wPacketSeq  byte
 	wPacketType packetType
+	// packetWriter is scoped to a streaming RPC send.
+	packetWriter func([]byte) (int, error)
 
 	// Read fields.
 	rbuf        []byte
@@ -74,6 +81,21 @@ func newTdsBuffer(bufsize uint16, transport io.ReadWriteCloser) *tdsBuffer {
 	}
 }
 
+// closeTransport interrupts I/O without releasing the packet buffers in use.
+// Cancellation and normal connection cleanup share the first close result.
+func (rw *tdsBuffer) closeTransport() error {
+	rw.transportCloseOnce.Do(func() {
+		rw.transportCloseErr = rw.transport.Close()
+	})
+	return rw.transportCloseErr
+}
+
+func (rw *tdsBuffer) close() error {
+	err := rw.closeTransport()
+	rw.releaseBufferOnce.Do(rw.bufClose)
+	return err
+}
+
 func (rw *tdsBuffer) ResizeBuffer(packetSize int) {
 	rw.packetSize = packetSize
 }
@@ -89,7 +111,12 @@ func (w *tdsBuffer) flush() (err error) {
 	w.wbuf[6] = w.wPacketSeq
 
 	// Write packet into underlying transport.
-	if _, err = w.transport.Write(w.wbuf[:w.wpos]); err != nil {
+	if w.packetWriter != nil {
+		if _, err = w.packetWriter(w.wbuf[:w.wpos]); err != nil {
+			return err
+		}
+		w.wbuf[1] &^= 0x08 // RESETCONNECTION is carried on the first packet only.
+	} else if _, err = w.transport.Write(w.wbuf[:w.wpos]); err != nil {
 		return err
 	}
 	// It is possible to create a whole new buffer after a flush.
@@ -149,7 +176,7 @@ func (w *tdsBuffer) BeginPacket(packetType packetType, resetSession bool) {
 }
 
 func (w *tdsBuffer) FinishPacket() error {
-	w.wbuf[1] |= 1 // Mark this as the last packet in the message.
+	w.wbuf[1] |= packetStatusEOM
 	return w.flush()
 }
 

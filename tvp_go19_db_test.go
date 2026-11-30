@@ -6,6 +6,7 @@ package mssql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log"
 	"reflect"
 	"testing"
@@ -13,6 +14,82 @@ import (
 
 	"github.com/shopspring/decimal"
 )
+
+func TestTVPStreamIntegration(t *testing.T) {
+	db := requireTestDB(t)
+	ctx := testContext(t)
+	const typeName = "dbo.GoMSSQLStreamTVPRows"
+	const procName = "dbo.GoMSSQLStreamTVPCount"
+	if _, err := db.ExecContext(ctx, "CREATE TYPE "+typeName+" AS TABLE (Payload VARBINARY(MAX))"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP TYPE " + typeName); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, "CREATE PROCEDURE "+procName+
+		" @items "+typeName+" READONLY, @label INT AS SELECT COUNT_BIG(*), @label FROM @items"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP PROCEDURE " + procName); err != nil {
+			t.Error(err)
+		}
+	})
+
+	type row struct{ Payload []byte }
+	payload := make([]byte, 1<<16)
+	prepared, err := db.PrepareContext(ctx, procName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	for _, count := range []int{3, 0} {
+		stream := NewTVPStream(typeName, func(yield func(row, error) bool) {
+			for i := 0; i < count; i++ {
+				if !yield(row{payload}, nil) {
+					return
+				}
+			}
+		})
+		var got, label int
+		err := prepared.QueryRowContext(ctx, sql.Named("items", stream), sql.Named("label", int32(37))).Scan(&got, &label)
+		if err != nil || got != count || label != 37 {
+			t.Fatalf("prepared stream returned (%d, %d), error %v", got, label, err)
+		}
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE #StreamTVP (Payload VARBINARY(MAX))"); err != nil {
+		t.Fatal(err)
+	}
+	sourceErr := errors.New("producer failed")
+	stream := NewTVPStream(typeName, func(yield func(row, error) bool) {
+		if yield(row{payload}, nil) {
+			yield(row{}, sourceErr)
+		}
+	})
+	if _, err := tx.ExecContext(ctx, "INSERT INTO #StreamTVP SELECT Payload FROM @p1", stream); !errors.Is(err, sourceErr) {
+		t.Fatalf("got %v, want producer error", err)
+	}
+	var count, xactState int
+	err = tx.QueryRowContext(ctx, "SELECT COUNT(*), XACT_STATE() FROM #StreamTVP").Scan(&count, &xactState)
+	if err != nil || count != 0 || xactState != 1 {
+		t.Fatalf("after abort got (%d, %d), error %v", count, xactState, err)
+	}
+	success := NewTVPStream(typeName, func(yield func(row, error) bool) { yield(row{payload}, nil) })
+	if _, err := tx.ExecContext(ctx, "INSERT INTO #StreamTVP SELECT Payload FROM @p1", success); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestTVPGoSQLTypesWithStandardType(t *testing.T) {
 	checkConnStr(t)

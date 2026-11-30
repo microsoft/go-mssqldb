@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"time"
@@ -38,7 +39,7 @@ var (
 type TVP struct {
 	//TypeName mustn't be default value
 	TypeName string
-	//Value must be the slice, mustn't be nil
+	// Value holds a non-nil slice of structs or the source set by NewTVPStream.
 	Value interface{}
 }
 
@@ -71,9 +72,34 @@ func (tvp TVP) encode(schema, name string, columnStr []columnStruct, tvpFieldInd
 	}
 	preparedBuffer := make([]byte, 0, 20+(10*len(columnStr)))
 	buf := bytes.NewBuffer(preparedBuffer)
+	if err := writeTVPMetadata(buf, schema, name, columnStr, encoding); err != nil {
+		return nil, err
+	}
+	stmt := newTVPRowStmt()
+	val := reflect.ValueOf(tvp.Value)
+	for i := 0; i < val.Len(); i++ {
+		row := val.Index(i)
+		buf.WriteByte(_TVP_ROW_TOKEN)
+		for colIdx, fieldIdx := range tvpFieldIndexes {
+			column := &columnStr[colIdx]
+			if column.Flags == fDefault {
+				continue
+			}
+			if err := stmt.writeTVPCell(buf, row.Field(fieldIdx), column, encoding); err != nil {
+				// Buffered TVPs historically report conversion errors as text.
+				// A Valuer's ErrBadConn must not cause database/sql to retry.
+				return nil, errors.New(err.Error())
+			}
+		}
+	}
+	buf.WriteByte(_TVP_END_TOKEN)
+	return buf.Bytes(), nil
+}
+
+func writeTVPMetadata(buf *bytes.Buffer, schema, name string, columnStr []columnStruct, encoding msdsn.EncodeParameters) error {
 	err := writeBVarChar(buf, "")
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	writeBVarChar(buf, schema)
@@ -83,80 +109,61 @@ func (tvp TVP) encode(schema, name string, columnStr []columnStruct, tvpFieldInd
 	for i, column := range columnStr {
 		binary.Write(buf, binary.LittleEndian, column.UserType)
 		binary.Write(buf, binary.LittleEndian, column.Flags)
-		writeTypeInfo(buf, &columnStr[i].ti, false, encoding)
+		if err := writeTypeInfo(buf, &columnStr[i].ti, false, encoding); err != nil {
+			return err
+		}
 		writeBVarChar(buf, "")
 	}
 	// The returned error is always nil
-	buf.WriteByte(_TVP_END_TOKEN)
+	return buf.WriteByte(_TVP_END_TOKEN)
+}
 
-	conn := new(Conn)
-	conn.sess = new(tdsSession)
-	conn.sess.loginAck = loginAckStruct{TDSVersion: verTDS73}
-	stmt := &Stmt{
-		c: conn,
+func newTVPRowStmt() Stmt {
+	return Stmt{c: &Conn{sess: &tdsSession{loginAck: loginAckStruct{TDSVersion: verTDS73}}}}
+}
+
+func (s *Stmt) writeTVPCell(w io.Writer, field reflect.Value, column *columnStruct, encoding msdsn.EncodeParameters) error {
+	value := field.Interface()
+	if size := tvpNullSize(value); size != 0 {
+		return writeTVPNull(w, size)
 	}
-
-	val := reflect.ValueOf(tvp.Value)
-	for i := 0; i < val.Len(); i++ {
-		refStr := reflect.ValueOf(val.Index(i).Interface())
-		buf.WriteByte(_TVP_ROW_TOKEN)
-		for columnStrIdx, fieldIdx := range tvpFieldIndexes {
-			if columnStr[columnStrIdx].Flags == fDefault {
-				continue
+	switch field.Kind() {
+	case reflect.Ptr:
+		if field.IsNil() {
+			switch value.(type) {
+			case *bool, *time.Time, *int8, *int16, *int32, *int64, *float32, *float64, *int,
+				*uint8, *uint16, *uint32, *uint64, *uint:
+				return writeTVPNull(w, 1)
+			default:
+				return writeTVPNull(w, 8)
 			}
-			field := refStr.Field(fieldIdx)
-			tvpVal := field.Interface()
-			if tvp.verifyStandardTypeOnNull(buf, tvpVal) {
-				continue
-			}
-			valOf := reflect.ValueOf(tvpVal)
-			elemKind := field.Kind()
-			if elemKind == reflect.Ptr && valOf.IsNil() {
-				switch tvpVal.(type) {
-				case *bool, *time.Time, *int8, *int16, *int32, *int64, *float32, *float64, *int,
-					*uint8, *uint16, *uint32, *uint64, *uint:
-					binary.Write(buf, binary.LittleEndian, uint8(0))
-					continue
-				default:
-					binary.Write(buf, binary.LittleEndian, uint64(_PLP_NULL))
-					continue
-				}
-			}
-			if elemKind == reflect.Slice && valOf.IsNil() {
-				binary.Write(buf, binary.LittleEndian, uint64(_PLP_NULL))
-				continue
-			}
-
-			cval, err := convertInputParameter(tvpVal)
-			if err != nil {
-				return nil, fmt.Errorf("failed to convert tvp parameter row col: %s", err)
-			}
-			param, err := stmt.makeParam(cval)
-			if err != nil {
-				return nil, fmt.Errorf("failed to make tvp parameter row col: %s", err)
-			}
-			columnStr[columnStrIdx].ti.Writer(buf, param.ti, param.buffer, encoding)
+		}
+	case reflect.Slice:
+		if field.IsNil() {
+			return writeTVPNull(w, 8)
 		}
 	}
-	buf.WriteByte(_TVP_END_TOKEN)
-	return buf.Bytes(), nil
+	converted, err := convertInputParameter(value)
+	if err != nil {
+		return fmt.Errorf("failed to convert tvp parameter row col: %w", err)
+	}
+	p, err := s.makeParam(converted)
+	if err != nil {
+		return fmt.Errorf("failed to make tvp parameter row col: %w", err)
+	}
+	return column.ti.Writer(w, p.ti, p.buffer, encoding)
 }
 
 func (tvp TVP) columnTypes() ([]columnStruct, []int, error) {
+	return tvp.columnTypesFor(reflect.TypeOf(tvp.Value).Elem())
+}
+
+func (tvp TVP) columnTypesFor(tvpRow reflect.Type) ([]columnStruct, []int, error) {
 	type fieldDetailStore struct {
 		defaultValue interface{}
 		isIdentity   bool
 	}
 
-	val := reflect.ValueOf(tvp.Value)
-	var firstRow interface{}
-	if val.Len() != 0 {
-		firstRow = val.Index(0).Interface()
-	} else {
-		firstRow = reflect.New(reflect.TypeOf(tvp.Value).Elem()).Elem().Interface()
-	}
-
-	tvpRow := reflect.TypeOf(firstRow)
 	columnCount := tvpRow.NumField()
 	defaultValues := make([]fieldDetailStore, 0, columnCount)
 	tvpFieldIndexes := make([]int, 0, columnCount)
@@ -187,12 +194,7 @@ func (tvp TVP) columnTypes() ([]columnStruct, []int, error) {
 		return nil, nil, ErrorSkip
 	}
 
-	conn := new(Conn)
-	conn.sess = new(tdsSession)
-	conn.sess.loginAck = loginAckStruct{TDSVersion: verTDS73}
-	stmt := &Stmt{
-		c: conn,
-	}
+	stmt := newTVPRowStmt()
 
 	columnConfiguration := make([]columnStruct, 0, columnCount)
 	for index, val := range defaultValues {
@@ -292,46 +294,51 @@ func (tvp TVP) createZeroType(fieldVal interface{}) interface{} {
 
 // verify types https://golang.org/pkg/database/sql/
 func (tvp TVP) verifyStandardTypeOnNull(buf *bytes.Buffer, tvpVal interface{}) bool {
-	const (
-		defaultNull = uint8(0)
-	)
+	size := tvpNullSize(tvpVal)
+	if size == 0 {
+		return false
+	}
+	writeTVPNull(buf, size)
+	return true
+}
 
+func tvpNullSize(tvpVal any) int {
 	switch val := tvpVal.(type) {
 	case sql.NullBool:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, defaultNull)
-			return true
+			return 1
 		}
 	case sql.NullFloat64:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, defaultNull)
-			return true
+			return 1
 		}
 	case sql.NullInt64:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, defaultNull)
-			return true
+			return 1
 		}
 	case sql.NullString:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, uint64(_PLP_NULL))
-			return true
+			return 8
 		}
 	case NullDate:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, defaultNull)
-			return true
+			return 1
 		}
 	case NullDateTime:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, defaultNull)
-			return true
+			return 1
 		}
 	case NullTime:
 		if !val.Valid {
-			binary.Write(buf, binary.LittleEndian, defaultNull)
-			return true
+			return 1
 		}
 	}
-	return false
+	return 0
+}
+
+func writeTVPNull(w io.Writer, size int) error {
+	if size == 8 {
+		return binary.Write(w, binary.LittleEndian, uint64(_PLP_NULL))
+	}
+	return binary.Write(w, binary.LittleEndian, uint8(0))
 }
