@@ -48,7 +48,7 @@ func (c *Conn) sendStreamingRPC(ctx context.Context, headers []headerStruct, pro
 func (c *Conn) discardStreamingConn() {
 	c.connectionGood = false
 	// database/sql will release the pooled buffer through Conn.Close.
-	_ = c.sess.buf.transport.Close()
+	_ = c.sess.buf.closeTransport()
 }
 
 func (c *Conn) writeStreamingRPC(ctx context.Context, headers []headerStruct, proc procId, params []param) (written, transportFailed bool, err error) {
@@ -62,7 +62,7 @@ func (c *Conn) writeStreamingRPC(ctx context.Context, headers []headerStruct, pr
 	if cancellable {
 		defer waitForContextAction(ctx, func() {
 			if writing.CompareAndSwap(true, false) {
-				_ = transport.Close()
+				_ = buf.closeTransport()
 			}
 		})()
 	}
@@ -124,7 +124,7 @@ func (c *Conn) abortStreamingRPC(ctx context.Context) error {
 	expired := false
 	stop := waitForContextAction(drainCtx, func() {
 		expired = true
-		_ = buf.transport.Close()
+		_ = buf.closeTransport()
 	})
 	confirmed := false
 	defer func() {

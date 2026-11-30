@@ -35,12 +35,15 @@ var bufpool = sync.Pool{
 // possible without locks. An attention sent after a failed write starts
 // a new message using the write buffer.
 type tdsBuffer struct {
-	transport io.ReadWriteCloser
+	transport          io.ReadWriteCloser
+	transportCloseOnce sync.Once
+	transportCloseErr  error
 
 	packetSize int
 
 	// bufClose is responsible for returning the buffer back to the pool
-	bufClose func()
+	bufClose          func()
+	releaseBufferOnce sync.Once
 
 	// Write fields.
 	wbuf        []byte
@@ -76,6 +79,21 @@ func newTdsBuffer(bufsize uint16, transport io.ReadWriteCloser) *tdsBuffer {
 		rpos:       8,
 		transport:  transport,
 	}
+}
+
+// closeTransport interrupts I/O without releasing the packet buffers in use.
+// Cancellation and normal connection cleanup share the first close result.
+func (rw *tdsBuffer) closeTransport() error {
+	rw.transportCloseOnce.Do(func() {
+		rw.transportCloseErr = rw.transport.Close()
+	})
+	return rw.transportCloseErr
+}
+
+func (rw *tdsBuffer) close() error {
+	err := rw.closeTransport()
+	rw.releaseBufferOnce.Do(rw.bufClose)
+	return err
 }
 
 func (rw *tdsBuffer) ResizeBuffer(packetSize int) {

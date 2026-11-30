@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -20,17 +22,20 @@ func TestTVPStreamMatchesSlice(t *testing.T) {
 		Skip    string `tvp:"-"`
 		Count   int32
 		Enabled bool
+		Float32 float32
+		Float64 float64
 		Text    string
 		Data    []byte
 		Null    sql.NullString
 		Guid    UniqueIdentifier
 	}
+	negativeZero := math.Copysign(0, -1)
 	for _, guidConversion := range []bool{false, true} {
 		for _, rows := range [][]row{
 			{},
 			{
-				{Count: -42, Enabled: true, Text: "abc世界𐐀", Data: []byte{1, 2}, Guid: UniqueIdentifier{1, 2, 3}},
-				{Text: "\xff", Data: []byte{}, Null: sql.NullString{String: "value", Valid: true}},
+				{Count: -42, Enabled: true, Float32: -1.25, Float64: -2.5, Text: "abc世界𐐀", Data: []byte{1, 2}, Guid: UniqueIdentifier{1, 2, 3}},
+				{Float32: float32(negativeZero), Float64: negativeZero, Text: "\xff", Data: []byte{}, Null: sql.NullString{String: "value", Valid: true}},
 				{},
 			},
 		} {
@@ -287,22 +292,50 @@ func TestTVPStreamAbortReply(t *testing.T) {
 type writeNotifyingConn struct {
 	net.Conn
 	started chan struct{}
+	closes  atomic.Int32
 }
 
-func (c writeNotifyingConn) Write(p []byte) (int, error) {
+func (c *writeNotifyingConn) Write(p []byte) (int, error) {
 	close(c.started)
 	return c.Conn.Write(p)
+}
+
+func (c *writeNotifyingConn) Close() error {
+	if c.closes.Add(1) != 1 {
+		return errors.New("transport closed more than once")
+	}
+	return c.Conn.Close()
 }
 
 func TestTVPStreamCancellationDuringWrite(t *testing.T) {
 	type row struct{ Data []byte }
 	client, server := net.Pipe()
-	defer client.Close()
 	defer server.Close()
 	started := make(chan struct{})
-	buf := newTdsBuffer(512, writeNotifyingConn{Conn: client, started: started})
-	defer buf.bufClose()
+	transport := &writeNotifyingConn{Conn: client, started: started}
+	buf := newTdsBuffer(512, transport)
+	release := buf.bufClose
+	releases := 0
+	buf.bufClose = func() {
+		releases++
+		if releases == 1 {
+			release()
+		}
+	}
 	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+	t.Cleanup(func() {
+		for range 2 {
+			if err := conn.Close(); err != nil {
+				t.Errorf("close after cancellation: %v", err)
+			}
+		}
+		if closes := transport.closes.Load(); closes != 1 {
+			t.Errorf("transport closed %d times, want 1", closes)
+		}
+		if releases != 1 {
+			t.Errorf("packet buffers released %d times, want 1", releases)
+		}
+	})
 	stmt := &Stmt{c: conn, query: "dbo.Consume"}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
