@@ -9,6 +9,8 @@ import (
 
 type packetType uint8
 
+const packetStatusEOM = 0x01
+
 type header struct {
 	PacketType packetType
 	Status     uint8
@@ -30,8 +32,8 @@ var bufpool = sync.Pool{
 
 // tdsBuffer reads and writes TDS packets of data to the transport.
 // The write and read buffers are separate to make sending attn signals
-// possible without locks. Currently attn signals are only sent during
-// reads, not writes.
+// possible without locks. An attention sent after a failed write starts
+// a new message using the write buffer.
 type tdsBuffer struct {
 	transport io.ReadWriteCloser
 
@@ -156,7 +158,7 @@ func (w *tdsBuffer) BeginPacket(packetType packetType, resetSession bool) {
 }
 
 func (w *tdsBuffer) FinishPacket() error {
-	w.wbuf[1] |= 1 // Mark this as the last packet in the message.
+	w.wbuf[1] |= packetStatusEOM
 	return w.flush()
 }
 

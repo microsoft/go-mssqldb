@@ -172,20 +172,20 @@ func TestTVPStreamRPCArguments(t *testing.T) {
 func TestTVPStreamProducerError(t *testing.T) {
 	type row struct{ Value []byte }
 	for _, tc := range []struct {
-		name   string
-		status uint16
-		size   int
-		valid  bool
+		name  string
+		reply []byte
+		size  int
+		valid bool
 	}{
-		{"before write", doneError, 0, true},
-		{"after write", doneError, 150_000, true},
-		{"unexpected reply", 0, 2_000, false},
+		{"before write", nil, 0, true},
+		{"after write", append(makeDoneReplyPacket(doneError), makeDoneReplyPacket(doneAttn)...), 150_000, true},
+		{"missing acknowledgement", makeDoneReplyPacket(doneError), 2_000, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The large case wraps the packet sequence number before the error.
-			reply := append(makeDoneReplyPacket(tc.status), makeDoneReplyPacket(0)...)
-			if tc.size == 0 {
-				reply = makeDoneReplyPacket(0)
+			reply := tc.reply
+			if tc.valid {
+				reply = append(reply, makeDoneReplyPacket(0)...)
 			}
 			transport := &countingTransport{reader: bytes.NewReader(reply)}
 			buf := newTdsBuffer(512, transport)
@@ -217,8 +217,8 @@ func TestTVPStreamProducerError(t *testing.T) {
 				if len(wire) != 0 || !conn.resetSession {
 					t.Fatal("local abort sent bytes or lost session reset")
 				}
-			} else if len(wire) < 8 || wire[len(wire)-7] != 0x03 {
-				t.Fatal("missing IGNORE|EOM trailer")
+			} else {
+				assertAttentionPacket(t, wire)
 			}
 			if tc.valid {
 				if _, err := stmt.ExecContext(t.Context(), nil); err != nil {
@@ -226,6 +226,18 @@ func TestTVPStreamProducerError(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func assertAttentionPacket(t *testing.T, wire []byte) {
+	t.Helper()
+	if len(wire) < headerSize {
+		t.Fatal("missing ATTENTION packet")
+	}
+	packet := wire[len(wire)-headerSize:]
+	if packetType(packet[0]) != packAttention || packet[1] != 1 ||
+		binary.BigEndian.Uint16(packet[2:]) != uint16(headerSize) {
+		t.Fatalf("invalid ATTENTION packet %x", packet)
 	}
 }
 
@@ -237,7 +249,8 @@ func TestTVPStreamAbortReply(t *testing.T) {
 		copy(p[headerSize:], payload)
 		return p
 	}
-	done := makeDoneReplyPacket(doneError | doneInxact)[headerSize:]
+	done := makeDoneReplyPacket(doneAttn | doneInxact)[headerSize:]
+	interrupted := packet(packReply, 1, 1, append(infoLikeToken(tokenInfo), makeDoneReplyPacket(doneError)[headerSize:]...))
 	doneProc := bytes.Clone(done)
 	doneProc[0] = byte(tokenDoneProc)
 	rollback := append([]byte{byte(tokenEnvChange), 3, 0, envTypRollbackTran, 0, 0}, done...)
@@ -246,9 +259,12 @@ func TestTVPStreamAbortReply(t *testing.T) {
 		reply []byte
 		valid bool
 	}{
-		{"final DONE_ERROR", packet(packReply, 1, 1, done), true},
-		{"split DONE_ERROR", append(packet(packReply, 0, 1, done[:5]), packet(packReply, 1, 2, done[5:])...), true},
+		{"final DONE_ATTN", packet(packReply, 1, 1, done), true},
+		{"split DONE_ATTN", append(packet(packReply, 0, 1, done[:5]), packet(packReply, 1, 2, done[5:])...), true},
+		{"interrupted RPC before DONE_ATTN", append(bytes.Clone(interrupted), packet(packReply, 1, 1, done)...), true},
+		{"interrupted RPC without acknowledgement", interrupted, false},
 		{"DONEPROC", packet(packReply, 1, 1, doneProc), false},
+		{"non-final acknowledgement", makeDoneReplyPacket(doneAttn | doneMore), false},
 		{"missing EOM", packet(packReply, 2, 1, done), false},
 		{"rollback before DONE", packet(packReply, 1, 1, rollback), false},
 		{"trailing token", packet(packReply, 1, 1, append(bytes.Clone(done), byte(tokenDone))), false},
@@ -261,7 +277,7 @@ func TestTVPStreamAbortReply(t *testing.T) {
 			buf.BeginPacket(packRPCRequest, false)
 			conn := &Conn{sess: &tdsSession{buf: buf, tranid: 42}, connectionGood: true, inTransaction: true}
 			err := conn.abortStreamingRPC(t.Context())
-			if (err == nil) != tc.valid || conn.IsValid() != tc.valid || conn.sess.tranid != 42 {
+			if (err == nil) != tc.valid || conn.IsValid() != tc.valid || tc.valid && conn.sess.tranid != 42 {
 				t.Fatalf("got err %v, connection valid %v, transaction descriptor %d", err, conn.IsValid(), conn.sess.tranid)
 			}
 		})
@@ -309,7 +325,7 @@ func TestTVPStreamCancellationDuringWrite(t *testing.T) {
 
 func TestTVPStreamCancellationBetweenWrites(t *testing.T) {
 	type row struct{ Data []byte }
-	transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(doneError))}
+	transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(doneAttn))}
 	buf := newTdsBuffer(512, transport)
 	t.Cleanup(buf.bufClose)
 	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
@@ -326,9 +342,7 @@ func TestTVPStreamCancellationBetweenWrites(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !conn.IsValid() {
 		t.Fatalf("between-write cancellation returned %v, connection valid = %v", err, conn.IsValid())
 	}
-	if wire := transport.writes.Bytes(); len(wire) < 8 || wire[len(wire)-7] != 0x03 {
-		t.Fatal("missing IGNORE|EOM trailer")
-	}
+	assertAttentionPacket(t, transport.writes.Bytes())
 }
 
 type shortWriteTransport struct{ discardRWC }
@@ -347,6 +361,16 @@ func TestTVPStreamShortWrite(t *testing.T) {
 	_, err := stmt.ExecContext(t.Context(), []driver.NamedValue{{Value: stream}})
 	if !errors.Is(err, io.ErrShortWrite) || errors.Is(err, driver.ErrBadConn) || conn.IsValid() {
 		t.Fatalf("short write returned %v, connection valid = %v", err, conn.IsValid())
+	}
+}
+
+func TestTVPStreamAttentionShortWrite(t *testing.T) {
+	buf := newTdsBuffer(512, shortWriteTransport{})
+	t.Cleanup(buf.bufClose)
+	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+
+	if err := conn.abortStreamingRPC(t.Context()); !errors.Is(err, io.ErrShortWrite) || conn.IsValid() {
+		t.Fatalf("short ATTENTION write returned %v, connection valid = %v", err, conn.IsValid())
 	}
 }
 

@@ -3,7 +3,6 @@ package mssql
 import (
 	"context"
 	"database/sql/driver"
-	"encoding/binary"
 	"errors"
 	"io"
 	"sync/atomic"
@@ -136,23 +135,6 @@ func (c *Conn) abortStreamingRPC(ctx context.Context) error {
 		}
 	}()
 
-	// MS-TDS 2.2.1.7 cancels an incomplete request with an empty continuation
-	// carrying IGNORE and EOM. The packet type and sequence remain in place.
-	buf.wpos = headerSize
-	buf.wbuf[1] = 0x03
-	buf.packetWriter = func(packet []byte) (int, error) {
-		n, err := buf.transport.Write(packet)
-		if err == nil && n != len(packet) {
-			err = io.ErrShortWrite
-		}
-		return n, err
-	}
-	err := buf.flush()
-	buf.packetWriter = nil
-	if err != nil {
-		return err
-	}
-
 	if c.sess.readDone != nil {
 		select {
 		case <-c.sess.readDone:
@@ -160,44 +142,66 @@ func (c *Conn) abortStreamingRPC(ctx context.Context) error {
 			return drainCtx.Err()
 		}
 	}
-	if err := readStreamingAbortReply(buf); err != nil {
+
+	// Match SqlClient's RPC write-failure cleanup. Starting an ATTENTION
+	// message drops the unsent RPC bytes.
+	buf.packetWriter = func(packet []byte) (int, error) {
+		n, err := buf.transport.Write(packet)
+		if err == nil && n != len(packet) {
+			err = io.ErrShortWrite
+		}
+		return n, err
+	}
+	err := sendAttention(buf)
+	buf.packetWriter = nil
+	if err != nil {
 		return err
 	}
-	if err := drainCtx.Err(); err != nil {
+
+	transaction := c.sess.tranid
+	if err := c.sess.drainStreamingAttention(drainCtx); err != nil {
 		return err
+	}
+	if c.inTransaction && c.sess.tranid != transaction {
+		return errors.New("transaction changed during streaming RPC cancellation")
 	}
 	confirmed = true
 	return nil
 }
 
-// readStreamingAbortReply accepts only a single final DONE_ERROR token and
-// leaves session state untouched, even when the reply contains other tokens.
-func readStreamingAbortReply(buf *tdsBuffer) error {
-	unexpectedReply := errors.New("expected a final DONE_ERROR response after IGNORE|EOM")
-	var done [1 + 2 + 2 + 8]byte // token, status, command, row count
-	remaining := done[:]
+// SQL Server can finish the interrupted RPC with DONE_ERROR and send its
+// attention acknowledgement in a separate response.
+func (sess *tdsSession) drainStreamingAttention(ctx context.Context) error {
 	for {
-		packet, err := buf.BeginRead()
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		chunk := buf.rbuf[buf.rpos:buf.rsize]
-		if packet != packReply || len(chunk) == 0 || len(chunk) > len(remaining) {
-			return unexpectedReply
+		reader := startReading(sess, ctx, outputs{})
+		var acknowledged bool
+		var responseErr error
+		for tok := range reader.tokChan {
+			switch tok := tok.(type) {
+			case doneStruct:
+				if tok.Status&doneAttn != 0 {
+					if tok.tokenType != tokenDone || tok.Status&doneMore != 0 {
+						responseErr = errors.New("invalid DONE_ATTN after streaming RPC cancellation")
+					}
+					acknowledged = true
+				}
+			case error:
+				responseErr = tok
+			}
 		}
-		remaining = remaining[copy(remaining, chunk):]
-		buf.rpos = buf.rsize
-		if buf.rbuf[1]&0x01 != 0 { // EOM
-			break
+		<-sess.readDone
+		if responseErr != nil {
+			return responseErr
 		}
-		if len(remaining) == 0 {
-			return unexpectedReply
+		buf := sess.buf
+		if buf.rPacketType != packReply || buf.rbuf[1]&packetStatusEOM == 0 || buf.rpos != buf.rsize {
+			return errors.New("incomplete TDS response after streaming RPC cancellation")
+		}
+		if acknowledged {
+			return ctx.Err()
 		}
 	}
-	status := binary.LittleEndian.Uint16(done[1:])
-	if len(remaining) != 0 || token(done[0]) != tokenDone ||
-		status&doneError == 0 || status&(doneMore|doneAttn|doneSrvError) != 0 {
-		return unexpectedReply
-	}
-	return nil
 }
