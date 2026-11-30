@@ -18,23 +18,31 @@ import (
 
 func TestTVPStreamMatchesSlice(t *testing.T) {
 	type row struct {
-		ID      int64  `tvp:"@identity"`
-		Skip    string `tvp:"-"`
-		Count   int32
-		Enabled bool
-		Float32 float32
-		Float64 float64
-		Text    string
-		Data    []byte
-		Null    sql.NullString
-		Guid    UniqueIdentifier
+		ID           int64  `tvp:"@identity"`
+		Skip         string `tvp:"-"`
+		Count        int32
+		Tiny         uint8
+		Enabled      bool
+		Float32      float32
+		Float64      float64
+		Text         string
+		Data         []byte
+		Null         sql.NullString
+		Guid         UniqueIdentifier
+		OptionalID   *int64
+		OptionalText *string
 	}
 	negativeZero := math.Copysign(0, -1)
+	optionalID, optionalText := int64(7), "optional"
 	for _, guidConversion := range []bool{false, true} {
 		for _, rows := range [][]row{
 			{},
 			{
-				{Count: -42, Enabled: true, Float32: -1.25, Float64: -2.5, Text: "abc世界𐐀", Data: []byte{1, 2}, Guid: UniqueIdentifier{1, 2, 3}},
+				{
+					Count: -42, Tiny: 255, Enabled: true, Float32: -1.25, Float64: -2.5,
+					Text: "abc世界𐐀", Data: []byte{1, 2}, Guid: UniqueIdentifier{1, 2, 3},
+					OptionalID: &optionalID, OptionalText: &optionalText,
+				},
 				{Float32: float32(negativeZero), Float64: negativeZero, Text: "\xff", Data: []byte{}, Null: sql.NullString{String: "value", Valid: true}},
 				{},
 			},
@@ -68,24 +76,37 @@ func TestTVPStreamMatchesSlice(t *testing.T) {
 
 func TestTVPStreamValidation(t *testing.T) {
 	type row struct{ Number int32 }
+	type skippedRow struct {
+		Number int32 `tvp:"-"`
+	}
 	stmt := &Stmt{c: &Conn{sess: &tdsSession{}}}
 	unexpectedCall := func(func(row, error) bool) { t.Fatal("source invoked during parameter preparation") }
+	maxIdentifier := strings.Repeat("𐐀", 64) // 128 UTF-16 code units
 	for _, tvp := range []TVP{
 		NewTVPStream[row]("dbo.Sample", nil),
 		NewTVPStream("", unexpectedCall),
 		NewTVPStream("db.dbo.Sample", unexpectedCall),
+		NewTVPStream("dbo.Bad[Name", unexpectedCall),
+		NewTVPStream("dbo.[]", unexpectedCall),
+		NewTVPStream("dbo.["+maxIdentifier+"a]", unexpectedCall),
 		NewTVPStream("dbo.Sample", func(func(*row, error) bool) { t.Fatal("invalid source invoked") }),
 		NewTVPStream("dbo.Sample", func(func(struct{ hidden int }, error) bool) { t.Fatal("invalid source invoked") }),
+		NewTVPStream("dbo.Sample", func(func(skippedRow, error) bool) { t.Fatal("invalid source invoked") }),
 	} {
 		if _, err := stmt.makeParam(tvp); err == nil {
 			t.Errorf("accepted invalid TVP %q", tvp.TypeName)
 		}
 	}
 
-	args := []namedValue{{Ordinal: 1, Value: NewTVPStream("[dbo].[a]]b.c]", unexpectedCall)}}
-	decl, err := stmt.buildParametersForColumnEncryption(args)
-	if err != nil || decl != "@p1 [dbo].[a]]b.c] READONLY" {
-		t.Fatalf("declaration = %q, err = %v", decl, err)
+	for _, tc := range []struct{ typeName, declaration string }{
+		{"[dbo].[a]]b.c]", "@p1 [dbo].[a]]b.c] READONLY"},
+		{"[" + maxIdentifier + "]", "@p1 [" + maxIdentifier + "] READONLY"},
+	} {
+		args := []namedValue{{Ordinal: 1, Value: NewTVPStream(tc.typeName, unexpectedCall)}}
+		decl, err := stmt.buildParametersForColumnEncryption(args)
+		if err != nil || decl != tc.declaration {
+			t.Errorf("declaration = %q, want %q, err = %v", decl, tc.declaration, err)
+		}
 	}
 }
 
@@ -174,17 +195,32 @@ func TestTVPStreamRPCArguments(t *testing.T) {
 	}
 }
 
+type streamingTVPValuer struct{ err error }
+
+func (v streamingTVPValuer) Value() (driver.Value, error) {
+	if v.err != nil {
+		return nil, v.err
+	}
+	return int64(1), nil
+}
+
 func TestTVPStreamProducerError(t *testing.T) {
-	type row struct{ Value []byte }
+	type row struct {
+		Value []byte
+		Cell  streamingTVPValuer
+	}
+	recovery := append(makeDoneReplyPacket(doneError), makeDoneReplyPacket(doneAttn)...)
 	for _, tc := range []struct {
-		name  string
-		reply []byte
-		size  int
-		valid bool
+		name        string
+		reply       []byte
+		size        int
+		valid       bool
+		valuerError bool
 	}{
-		{"before write", nil, 0, true},
-		{"after write", append(makeDoneReplyPacket(doneError), makeDoneReplyPacket(doneAttn)...), 150_000, true},
-		{"missing acknowledgement", makeDoneReplyPacket(doneError), 2_000, false},
+		{name: "before write", valid: true},
+		{name: "after write", reply: recovery, size: 150_000, valid: true},
+		{name: "valuer error after write", reply: recovery, size: 2_000, valid: true, valuerError: true},
+		{name: "missing acknowledgement", reply: makeDoneReplyPacket(doneError), size: 2_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The large case wraps the packet sequence number before the error.
@@ -199,14 +235,20 @@ func TestTVPStreamProducerError(t *testing.T) {
 			stmt := &Stmt{c: conn, query: "dbo.Consume"}
 			sourceErr := errors.New("source failure")
 			stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
-				if tc.size > 0 && !yield(row{make([]byte, tc.size)}, nil) {
+				if tc.size > 0 && !yield(row{Value: make([]byte, tc.size)}, nil) {
 					t.Fatal("driver stopped before source error")
 				}
 				_, writes := transport.counts()
 				if (writes > 0) != (tc.size > 0) {
 					t.Fatalf("got %d writes during iteration", writes)
 				}
-				if yield(row{}, sourceErr) {
+				var next row
+				yieldErr := sourceErr
+				if tc.valuerError {
+					next.Cell.err = sourceErr
+					yieldErr = nil
+				}
+				if yield(next, yieldErr) {
 					t.Fatal("iterator continued after error")
 				}
 			})
@@ -226,6 +268,53 @@ func TestTVPStreamProducerError(t *testing.T) {
 				assertAttentionPacket(t, wire)
 			}
 			if tc.valid {
+				if _, err := stmt.ExecContext(t.Context(), nil); err != nil {
+					t.Fatalf("connection reuse: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestTVPStreamProducerPanic(t *testing.T) {
+	type row struct{ Payload []byte }
+	for _, tc := range []struct {
+		name  string
+		size  int
+		valid bool
+	}{
+		{"before write", 0, true},
+		{"after write", 2_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(0))}
+			buf := newTdsBuffer(512, transport)
+			conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true, resetSession: true}
+			defer conn.Close()
+			stmt := &Stmt{c: conn, query: "dbo.Consume"}
+			const producerPanic = "producer panic"
+			stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+				if tc.size > 0 && !yield(row{Payload: make([]byte, tc.size)}, nil) {
+					t.Fatal("driver stopped before source panic")
+				}
+				panic(producerPanic)
+			})
+			func() {
+				defer func() {
+					if got := recover(); got != producerPanic {
+						t.Fatalf("got panic %v, want %q", got, producerPanic)
+					}
+				}()
+				_, _ = stmt.ExecContext(t.Context(), []driver.NamedValue{{Value: stream}})
+			}()
+			_, writes := transport.counts()
+			if conn.IsValid() != tc.valid || (writes == 0) != tc.valid {
+				t.Fatalf("connection valid %v, packet writes %d", conn.IsValid(), writes)
+			}
+			if tc.valid {
+				if !conn.resetSession {
+					t.Fatal("local abort lost session reset")
+				}
 				if _, err := stmt.ExecContext(t.Context(), nil); err != nil {
 					t.Fatalf("connection reuse: %v", err)
 				}
@@ -370,6 +459,9 @@ func TestTVPStreamCancellationBetweenWrites(t *testing.T) {
 			t.Fatal("unexpected stop")
 		}
 		cancel()
+		if yield(row{}, nil) {
+			t.Fatal("iterator continued after context cancellation")
+		}
 	})
 	_, err := stmt.QueryContext(ctx, []driver.NamedValue{{Value: stream}})
 	if !errors.Is(err, context.Canceled) || !conn.IsValid() {
