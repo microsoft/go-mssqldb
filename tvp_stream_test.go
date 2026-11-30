@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestTVPStreamMatchesSlice(t *testing.T) {
@@ -205,6 +207,7 @@ func (v streamingTVPValuer) Value() (driver.Value, error) {
 }
 
 func TestTVPStreamProducerError(t *testing.T) {
+	const packetSize = 512
 	type row struct {
 		Value []byte
 		Cell  streamingTVPValuer
@@ -229,7 +232,7 @@ func TestTVPStreamProducerError(t *testing.T) {
 				reply = append(reply, makeDoneReplyPacket(0)...)
 			}
 			transport := &countingTransport{reader: bytes.NewReader(reply)}
-			buf := newTdsBuffer(512, transport)
+			buf := newTdsBuffer(packetSize, transport)
 			t.Cleanup(buf.bufClose)
 			conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true, resetSession: true}
 			stmt := &Stmt{c: conn, query: "dbo.Consume"}
@@ -265,7 +268,7 @@ func TestTVPStreamProducerError(t *testing.T) {
 					t.Fatal("local abort sent bytes or lost session reset")
 				}
 			} else {
-				assertAttentionPacket(t, wire)
+				assertStreamingAbortPackets(t, wire, packetSize, 0x08)
 			}
 			if tc.valid {
 				if _, err := stmt.ExecContext(t.Context(), nil); err != nil {
@@ -323,15 +326,23 @@ func TestTVPStreamProducerPanic(t *testing.T) {
 	}
 }
 
-func assertAttentionPacket(t *testing.T, wire []byte) {
+func assertStreamingAbortPackets(t *testing.T, wire []byte, packetSize int, firstStatus byte) {
 	t.Helper()
-	if len(wire) < headerSize {
-		t.Fatal("missing ATTENTION packet")
+	if len(wire) <= headerSize || (len(wire)-headerSize)%packetSize != 0 {
+		t.Fatalf("got %d wire bytes, want full RPC packets followed by ATTENTION", len(wire))
 	}
-	packet := wire[len(wire)-headerSize:]
-	if packetType(packet[0]) != packAttention || packet[1] != 1 ||
-		binary.BigEndian.Uint16(packet[2:]) != uint16(headerSize) {
-		t.Fatalf("invalid ATTENTION packet %x", packet)
+	for seq := byte(1); len(wire) > headerSize; seq++ {
+		header := wire[:headerSize]
+		if packetType(header[0]) != packRPCRequest || header[1] != firstStatus ||
+			binary.BigEndian.Uint16(header[2:]) != uint16(packetSize) || header[6] != seq {
+			t.Fatalf("invalid RPC packet before ATTENTION: %x", header)
+		}
+		wire = wire[packetSize:]
+		firstStatus = 0
+	}
+	if packetType(wire[0]) != packAttention || wire[1] != packetStatusEOM ||
+		binary.BigEndian.Uint16(wire[2:]) != uint16(headerSize) || wire[6] != 1 {
+		t.Fatalf("invalid ATTENTION packet %x", wire)
 	}
 }
 
@@ -378,10 +389,21 @@ func TestTVPStreamAbortReply(t *testing.T) {
 	}
 }
 
-type writeNotifyingConn struct {
+type closeCountingConn struct {
 	net.Conn
+	closes atomic.Int32
+}
+
+func (c *closeCountingConn) Close() error {
+	if c.closes.Add(1) != 1 {
+		return errors.New("transport closed more than once")
+	}
+	return c.Conn.Close()
+}
+
+type writeNotifyingConn struct {
+	closeCountingConn
 	started chan struct{}
-	closes  atomic.Int32
 }
 
 func (c *writeNotifyingConn) Write(p []byte) (int, error) {
@@ -389,11 +411,103 @@ func (c *writeNotifyingConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-func (c *writeNotifyingConn) Close() error {
-	if c.closes.Add(1) != 1 {
-		return errors.New("transport closed more than once")
+func TestTVPStreamAbortDrainTimeout(t *testing.T) {
+	const packetSize = 512
+	type row struct{ Data []byte }
+	// Split the DONE token after its status, leaving the next packet unsent.
+	partialDone := makeDoneReplyPacket(doneAttn)[:headerSize+3]
+	partialDone[1] = 0
+	binary.BigEndian.PutUint16(partialDone[2:], uint16(len(partialDone)))
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{name: "no reply"},
+		{name: "partial DONE_ATTN", reply: partialDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				transport := &closeCountingConn{Conn: client}
+				buf := newTdsBuffer(packetSize, transport)
+				release := buf.bufClose
+				releases := 0
+				buf.bufClose = func() {
+					releases++
+					if releases == 1 {
+						release()
+					}
+				}
+				conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+				stmt := &Stmt{c: conn, query: "dbo.Consume"}
+				sourceErr := errors.New("source failure")
+				stream := NewTVPStream("dbo.Sample", func(yield func(row, error) bool) {
+					if yield(row{make([]byte, packetSize)}, nil) {
+						yield(row{}, sourceErr)
+					}
+				})
+				execDone := make(chan struct{})
+				var execErr error
+				go func() {
+					defer close(execDone)
+					_, execErr = stmt.ExecContext(t.Context(), []driver.NamedValue{{Value: stream}})
+				}()
+				t.Cleanup(func() {
+					_ = server.Close()
+					<-execDone
+					for range 2 {
+						if err := conn.Close(); err != nil {
+							t.Errorf("close after cancellation: %v", err)
+						}
+					}
+					if closes := transport.closes.Load(); closes != 1 || releases != 1 {
+						t.Errorf("got %d transport closes and %d buffer releases, want one each", closes, releases)
+					}
+				})
+
+				// Bound peer I/O even if the expected request sequence changes.
+				if err := server.SetDeadline(time.Now().Add(2 * cancelDrainTimeout)); err != nil {
+					t.Fatal(err)
+				}
+				wire := make([]byte, packetSize+headerSize)
+				if _, err := io.ReadFull(server, wire); err != nil {
+					t.Fatalf("reading RPC and ATTENTION: %v", err)
+				}
+				assertStreamingAbortPackets(t, wire, packetSize, 0)
+				if len(tc.reply) != 0 {
+					if _, err := server.Write(tc.reply); err != nil {
+						t.Fatalf("writing partial DONE_ATTN: %v", err)
+					}
+				}
+
+				time.Sleep(cancelDrainTimeout - time.Nanosecond)
+				synctest.Wait()
+				select {
+				case <-execDone:
+					t.Fatalf("execution returned before the drain timeout: %v", execErr)
+				default:
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				select {
+				case <-execDone:
+					if !errors.Is(execErr, sourceErr) || errors.Is(execErr, driver.ErrBadConn) || conn.IsValid() {
+						t.Fatalf("execution returned %v, connection valid = %v", execErr, conn.IsValid())
+					}
+				default:
+					t.Fatal("execution did not return at the drain timeout")
+				}
+				select {
+				case <-conn.sess.readDone:
+				default:
+					t.Fatal("response reader did not finish")
+				}
+				if closes := transport.closes.Load(); closes != 1 || releases != 0 {
+					t.Fatalf("before Conn.Close got %d transport closes and %d buffer releases", closes, releases)
+				}
+			})
+		})
 	}
-	return c.Conn.Close()
 }
 
 func TestTVPStreamCancellationDuringWrite(t *testing.T) {
@@ -401,7 +515,7 @@ func TestTVPStreamCancellationDuringWrite(t *testing.T) {
 	client, server := net.Pipe()
 	defer server.Close()
 	started := make(chan struct{})
-	transport := &writeNotifyingConn{Conn: client, started: started}
+	transport := &writeNotifyingConn{closeCountingConn: closeCountingConn{Conn: client}, started: started}
 	buf := newTdsBuffer(512, transport)
 	release := buf.bufClose
 	releases := 0
@@ -446,9 +560,10 @@ func TestTVPStreamCancellationDuringWrite(t *testing.T) {
 }
 
 func TestTVPStreamCancellationBetweenWrites(t *testing.T) {
+	const packetSize = 512
 	type row struct{ Data []byte }
 	transport := &countingTransport{reader: bytes.NewReader(makeDoneReplyPacket(doneAttn))}
-	buf := newTdsBuffer(512, transport)
+	buf := newTdsBuffer(packetSize, transport)
 	t.Cleanup(buf.bufClose)
 	conn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
 	stmt := &Stmt{c: conn, query: "dbo.Consume"}
@@ -467,7 +582,7 @@ func TestTVPStreamCancellationBetweenWrites(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !conn.IsValid() {
 		t.Fatalf("between-write cancellation returned %v, connection valid = %v", err, conn.IsValid())
 	}
-	assertAttentionPacket(t, transport.writes.Bytes())
+	assertStreamingAbortPackets(t, transport.writes.Bytes(), packetSize, 0)
 }
 
 type shortWriteTransport struct{ discardRWC }

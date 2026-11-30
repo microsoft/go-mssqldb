@@ -143,8 +143,10 @@ func (c *Conn) abortStreamingRPC(ctx context.Context) error {
 		}
 	}
 
-	// Match SqlClient's RPC write-failure cleanup. Starting an ATTENTION
-	// message drops the unsent RPC bytes.
+	// MS-TDS 2.2.1.7 specifies IGNORE|EOM for an incomplete request, but
+	// SQL Server can return error 4002 for that packet with an unfinished TVP.
+	// Follow SqlClient's FailureCleanup: drop the unsent RPC bytes, send a
+	// standalone ATTENTION, and drain through DONE_ATTN before reuse.
 	buf.packetWriter = func(packet []byte) (int, error) {
 		n, err := buf.transport.Write(packet)
 		if err == nil && n != len(packet) {
