@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/microsoft/go-mssqldb/internal/cp"
 )
 
 func TestAppendUTF16LE(t *testing.T) {
@@ -76,7 +78,11 @@ func TestRawBulkEncoding(t *testing.T) {
 		{"date", typeInfo{TypeId: typeDateN, Size: 3}, func(r *RawBulk) { r.Date(UnixEpochDays) }, []byte{3, 0x3a, 0xf9, 0x0a}},
 		{"time(7)", typeInfo{TypeId: typeTimeN, Size: 5, Scale: 7}, func(r *RawBulk) { r.Time(1e9 + 150) }, []byte{5, 0x81, 0x96, 0x98, 0, 0}},
 		{"datetime2(0)", typeInfo{TypeId: typeDateTime2N, Size: 6, Scale: 0}, func(r *RawBulk) { r.DateTime2(1, 61e9) }, []byte{6, 61, 0, 0, 1, 0, 0}},
-		{"datetimeoffset(0)", typeInfo{TypeId: typeDateTimeOffsetN, Size: 8, Scale: 0}, func(r *RawBulk) { r.DateTimeOffset(0, 0, -60) }, []byte{8, 0, 0, 0, 0, 0, 0, 0xc4, 0xff}},
+		{"datetimeoffset(0)", typeInfo{TypeId: typeDateTimeOffsetN, Size: 8, Scale: 0}, func(r *RawBulk) { r.DateTimeOffset(1, 0, -60) }, []byte{8, 0, 0, 0, 1, 0, 0, 0xc4, 0xff}},
+		{"datetimeoffset(0) max", typeInfo{TypeId: typeDateTimeOffsetN, Size: 8, Scale: 0}, func(r *RawBulk) { r.DateTimeOffset(maxDays, 82800e9, 59) },
+			[]byte{8, 0x70, 0x43, 0x01, 0xda, 0xb9, 0x37, 59, 0}},
+		{"varchar value cp1252", typeInfo{TypeId: typeBigVarChar, Size: 10, Collation: cp1252}, func(r *RawBulk) { r.Value("é") }, []byte{1, 0, 0xe9}},
+		{"xml as nvarchar(max) null", typeInfo{TypeId: typeNVarChar, Size: 0xffff}, func(r *RawBulk) { r.Null() }, bytes.Repeat([]byte{0xff}, 8)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := rawBulkWith(rawBulkColumn("c", tc.col))
@@ -107,6 +113,10 @@ func TestRawBulkRejects(t *testing.T) {
 		{"nan", typeInfo{TypeId: typeFltN, Size: 8}, func(r *RawBulk) { r.Float(math.NaN()) }, "no SQL Server form"},
 		{"day range", typeInfo{TypeId: typeDateN, Size: 3}, func(r *RawBulk) { r.Date(-1) }, "outside"},
 		{"time range", typeInfo{TypeId: typeTimeN, Size: 5, Scale: 7}, func(r *RawBulk) { r.Time(86400 * 1e9) }, "not a time of day"},
+		{"datetimeoffset local before 0001", typeInfo{TypeId: typeDateTimeOffsetN, Size: 8, Scale: 0}, func(r *RawBulk) { r.DateTimeOffset(0, 0, -60) }, "local time"},
+		{"datetimeoffset local after 9999", typeInfo{TypeId: typeDateTimeOffsetN, Size: 8, Scale: 0}, func(r *RawBulk) { r.DateTimeOffset(maxDays, 82800e9, 60) }, "local time"},
+		{"real overflow", typeInfo{TypeId: typeFltN, Size: 4}, func(r *RawBulk) { r.Float(1e100) }, "out of real range"},
+		{"varchar value unmappable", typeInfo{TypeId: typeBigVarChar, Size: 10, Collation: cp1252}, func(r *RawBulk) { r.Value("日本") }, "not representable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := rawBulkWith(rawBulkColumn("c", tc.col))
@@ -120,6 +130,131 @@ func TestRawBulkRejects(t *testing.T) {
 	r.Int(1)
 	if err := r.EndRow(); err == nil || !strings.Contains(err.Error(), "has 1 values, want 2") {
 		t.Fatalf("short row EndRow = %v", err)
+	}
+	// Done after a partial row reports it rather than dropping the value.
+	r = rawBulkWith(rawBulkColumn("a", typeInfo{TypeId: typeIntN, Size: 4}))
+	r.Int(1)
+	if n, err := r.Done(); err == nil || !strings.Contains(err.Error(), "not ended") {
+		t.Fatalf("Done with an unfinished row = %d, %v", n, err)
+	}
+}
+
+var cp1252 = cp.Collation{LcidAndFlags: 0x0409, SortId: 52}
+
+// rawBulkOver returns a RawBulk whose fallback Value path can run: Bulk
+// columns with their writers, over a session that is never written.
+func rawBulkOver(tis ...typeInfo) *RawBulk {
+	b := &Bulk{cn: &Conn{sess: &tdsSession{}}}
+	var cols []RawColumn
+	for i, ti := range tis {
+		switch {
+		case isPLP(&ti):
+			ti.Writer = writePLPType
+		case isLongLen(ti.TypeId):
+			ti.Writer = writeLongLenType
+		default:
+			ti.Writer = writeShortLenType
+		}
+		b.bulkColumns = append(b.bulkColumns, columnStruct{ColName: fmt.Sprint("c", i), ti: ti})
+		cols = append(cols, rawBulkColumn(fmt.Sprint("c", i), ti))
+	}
+	r := rawBulkWith(cols...)
+	r.bulk = b
+	return r
+}
+
+func TestRawBulkValue(t *testing.T) {
+	// Too long for varbinary(4): an error for EndRow, not a writer panic.
+	r := rawBulkOver(typeInfo{TypeId: typeBigVarBin, Size: 4})
+	r.Value(make([]byte, 0xffff))
+	if r.err == nil || !strings.Contains(r.err.Error(), "exceeds") || len(r.row) != 1 {
+		t.Fatalf("oversized Value: err %v, row % x", r.err, r.row)
+	}
+	for _, v := range []any{nil, []byte{1, 2, 3, 4}} {
+		r = rawBulkOver(typeInfo{TypeId: typeBigVarBin, Size: 4})
+		r.Value(v)
+		if r.err != nil {
+			t.Fatalf("Value(%v): %v", v, r.err)
+		}
+	}
+
+	// Strings, bare or from a driver.Valuer, take the column's code page.
+	for _, tc := range []struct {
+		v    any
+		want []byte
+	}{
+		{"é", []byte{1, 0, 0xe9}},
+		{sql.NullString{String: "é", Valid: true}, []byte{1, 0, 0xe9}},
+		{sql.NullString{}, []byte{0xff, 0xff}},
+	} {
+		r = rawBulkOver(typeInfo{TypeId: typeBigVarChar, Size: 10, Collation: cp1252})
+		r.Value(tc.v)
+		if r.err != nil || !bytes.Equal(r.row[1:], tc.want) {
+			t.Fatalf("Value(%#v) = % x, %v; want % x", tc.v, r.row[1:], r.err, tc.want)
+		}
+	}
+}
+
+// TestRawBulkEmptyText checks that "" into text or ntext is an empty value,
+// with a text pointer and a zero length, and only Null is the lone zero byte
+// of a NULL.
+func TestRawBulkEmptyText(t *testing.T) {
+	for _, typ := range []uint8{typeText, typeNText} {
+		for name, add := range map[string]func(r *RawBulk){
+			"String": func(r *RawBulk) { r.String("") },
+			"Value":  func(r *RawBulk) { r.Value("") },
+			"Null":   func(r *RawBulk) { r.Null() },
+		} {
+			r := rawBulkOver(typeInfo{TypeId: typ, Size: 0x7fffffff, Collation: cp1252})
+			add(r)
+			if r.err != nil {
+				t.Fatalf("type %#x %s: %v", typ, name, r.err)
+			}
+			got := r.row[1:]
+			if name == "Null" {
+				if !bytes.Equal(got, []byte{0}) {
+					t.Fatalf("type %#x Null = % x, want 00", typ, got)
+				}
+				continue
+			}
+			if len(got) < 5 || got[0] == 0 || !bytes.Equal(got[len(got)-4:], le32(0)) {
+				t.Fatalf("type %#x %s(\"\") = % x, want an empty non-NULL value", typ, name, got)
+			}
+		}
+	}
+}
+
+func TestRawBulkBytesRejectedBeforeCopy(t *testing.T) {
+	r := rawBulkWith(rawBulkColumn("b", typeInfo{TypeId: typeBigVarBin, Size: 4}))
+	r.Bytes(make([]byte, 1<<20))
+	if r.err == nil || cap(r.row) >= 1<<20 {
+		t.Fatalf("err %v, row capacity %d", r.err, cap(r.row))
+	}
+}
+
+func TestRawBulkDoneIsTerminal(t *testing.T) {
+	// Begin never ran on this Bulk, so its Done sends nothing.
+	r := rawBulkOver(typeInfo{TypeId: typeBigVarBin, Size: 4})
+	if _, err := r.Done(); err != nil {
+		t.Fatal(err)
+	}
+	r.bulk = nil // a second Done must not reach the connection
+	if _, err := r.Done(); err == nil || !strings.Contains(err.Error(), "already done") {
+		t.Fatalf("second Done = %v", err)
+	}
+}
+
+func TestRawBulkBeginColumnsAreACopy(t *testing.T) {
+	r := rawBulkWith(rawBulkColumn("a", typeInfo{TypeId: typeIntN, Size: 4}), rawBulkColumn("b", typeInfo{TypeId: typeBigVarChar, Size: 4}))
+	cols, err := r.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols[0], cols[1] = cols[1], cols[0]
+	r.Int(1)
+	r.String("x")
+	if r.err != nil {
+		t.Fatalf("reordering Begin's columns changed the load order: %v", r.err)
 	}
 }
 
@@ -201,6 +336,7 @@ func TestRawBulkRoundTrip(t *testing.T) {
 		return nil
 	})
 	if err != nil {
+		discard(c)
 		t.Fatal(err)
 	}
 
@@ -213,7 +349,7 @@ func TestRawBulkRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "255|-32768|-7|9223372036854775807|1|1.5|-2.25|-12345.6789|99999999999999999999999999999999999999|héllo😀|5001|xé|abc|00FF|9000|" +
-		"00112233-4455-6677-8899-aabbccddeeff|2026-08-01|12:34:56.123456|2026-08-01T12:34:56.1234567|2026-08-01T12:34:56.123Z|120|2026-08-01T12:34:56.123|12.50"
+		"00112233-4455-6677-8899-aabbccddeeff|2026-08-01|12:34:56.123456|2026-08-01T12:34:56.1234567|2026-08-01T14:34:56.123+02:00|120|2026-08-01T12:34:56.123|12.50"
 	if got != want {
 		t.Fatalf("row 1:\n got %s\nwant %s", got, want)
 	}
@@ -287,6 +423,7 @@ func BenchmarkBulkEncode(b *testing.B) {
 			return err
 		})
 		if err != nil {
+			discard(c)
 			b.Fatal(err)
 		}
 	}
@@ -320,15 +457,36 @@ func TestRawBulkCodePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, err := c.ExecContext(ctx, `CREATE TABLE ##cp (u varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
+	// Global, so a rejection can load it from another session, and unique, so
+	// concurrent runs against one server do not collide.
+	table := fmt.Sprintf("##cp_%d", time.Now().UnixNano())
+	// _UTF8 collations need SQL Server 2019 (15); earlier servers load column
+	// u as nvarchar and test the code pages alone.
+	var major int
+	if err := c.QueryRowContext(ctx, "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int)").Scan(&major); err != nil {
+		t.Fatal(err)
+	}
+	uDecl := "varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8"
+	if major < 15 {
+		t.Logf("SQL Server %d has no _UTF8 collations; skipping the UTF-8 column", major)
+		uDecl = "nvarchar(20)"
+	}
+	if _, err := c.ExecContext(ctx, `CREATE TABLE `+table+` (u `+uDecl+` NULL,
 		w varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS NULL, j varchar(20) COLLATE Japanese_CI_AS NULL,
 		g char(6) COLLATE Greek_CI_AS NULL, n nvarchar(20) NULL, tx text COLLATE Cyrillic_General_CI_AS NULL, ntx ntext NULL)`); err != nil {
 		t.Fatal(err)
 	}
+	// Deferred, so it runs before conn closes, and on conn rather than c, which
+	// a failed load discards.
+	defer func() {
+		if _, err := conn.ExecContext(context.Background(), "DROP TABLE "+table); err != nil {
+			t.Errorf("dropping %s: %v", table, err)
+		}
+	}()
 	names := []string{"u", "w", "j", "g", "n", "tx", "ntx"}
 	loadOn := func(c *sql.Conn, values ...string) error {
 		return c.Raw(func(dc any) error {
-			rb := dc.(*Conn).CreateRawBulk(ctx, "##cp", names, BulkOptions{})
+			rb := dc.(*Conn).CreateRawBulk(ctx, table, names, BulkOptions{})
 			if _, err := rb.Begin(); err != nil {
 				return err
 			}
@@ -352,27 +510,33 @@ func TestRawBulkCodePages(t *testing.T) {
 		}
 		defer fresh.Close()
 		err = loadOn(fresh, values...)
-		_ = fresh.Raw(func(any) error { return driver.ErrBadConn })
+		discard(fresh)
 		return err
 	}
 	if err := load("héllo😀", "héllo€", "日本語ｱ", "αβγ", "ünï", "привет", "日本"); err != nil {
+		discard(c)
 		t.Fatal(err)
 	}
 	var got string
 	if err := c.QueryRowContext(ctx, `SELECT CONCAT_WS('|', CAST(u AS nvarchar(20)) COLLATE DATABASE_DEFAULT, CAST(w AS nvarchar(20)) COLLATE DATABASE_DEFAULT, CAST(j AS nvarchar(20)) COLLATE DATABASE_DEFAULT, CAST(g AS nvarchar(20)) COLLATE DATABASE_DEFAULT, n,
-		CAST(CAST(tx AS varchar(max)) AS nvarchar(max)) COLLATE DATABASE_DEFAULT, CAST(ntx AS nvarchar(max))) FROM ##cp`).Scan(&got); err != nil {
+		CAST(CAST(tx AS varchar(max)) AS nvarchar(max)) COLLATE DATABASE_DEFAULT, CAST(ntx AS nvarchar(max))) FROM `+table).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	if want := "héllo😀|héllo€|日本語ｱ|αβγ   |ünï|привет|日本"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	defer func() { _, _ = c.ExecContext(ctx, "DROP TABLE ##cp") }()
 	if err := reject("a", "日本", "b", "c", "d", "e", "f"); err == nil || !strings.Contains(err.Error(), "not representable") {
 		t.Fatalf("unmappable varchar: err = %v", err)
 	}
 	if err := reject("a", "b", "c", "d", "e", "日本", "f"); err == nil || !strings.Contains(err.Error(), "not representable") {
 		t.Fatalf("unmappable text: err = %v", err)
 	}
+}
+
+// discard marks c bad so closing it drops the session, left mid-statement by a
+// failed bulk load, instead of returning it to the pool.
+func discard(c *sql.Conn) {
+	_ = c.Raw(func(any) error { return driver.ErrBadConn })
 }
 
 // captureTransport records what a tdsBuffer flushes.

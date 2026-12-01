@@ -2,12 +2,14 @@ package mssql
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/microsoft/go-mssqldb/internal/cp"
@@ -36,7 +38,7 @@ import (
 //
 // Value appends an arbitrary value through Bulk's own conversion, for the
 // column types the typed methods do not cover (datetime, smalldatetime, money,
-// text, ntext, image, sql_variant).
+// text, ntext, image). sql_variant columns are not supported.
 type RawBulk struct {
 	bulk    *Bulk
 	cols    []RawColumn
@@ -44,6 +46,7 @@ type RawBulk struct {
 	col     int
 	err     error
 	started bool
+	done    bool
 	crc     uint32
 }
 
@@ -64,10 +67,11 @@ func (c *Conn) CreateRawBulk(ctx context.Context, table string, columns []string
 const UnixEpochDays = 719162
 
 // Begin reads the destination's column metadata, sends the INSERT BULK
-// statement and returns the destination columns in load order.
+// statement and returns the destination columns in load order. The returned
+// slice is the caller's; reordering it does not change the load order.
 func (r *RawBulk) Begin() ([]RawColumn, error) {
 	if r.started {
-		return r.cols, nil
+		return slices.Clone(r.cols), nil
 	}
 	if err := r.bulk.sendBulkCommand(r.bulk.ctx); err != nil {
 		return nil, err
@@ -94,7 +98,7 @@ func (r *RawBulk) Begin() ([]RawColumn, error) {
 		r.cols[i] = c
 	}
 	r.row = append(r.row[:0], byte(tokenRow))
-	return r.cols, nil
+	return slices.Clone(r.cols), nil
 }
 
 // next returns the column the next value fills, or nil after recording an
@@ -126,6 +130,10 @@ func (r *RawBulk) Null() {
 	if c == nil {
 		return
 	}
+	r.appendNull(c)
+}
+
+func (r *RawBulk) appendNull(c *RawColumn) {
 	switch {
 	case isPLP(&c.ti):
 		r.row = binary.LittleEndian.AppendUint64(r.row, _PLP_NULL)
@@ -218,7 +226,6 @@ func (r *RawBulk) Float(v float64) {
 		size = 8
 	case typeFltN:
 		size = c.ti.Size
-		r.row = append(r.row, byte(size))
 	default:
 		r.fail(c, "not a float column")
 		return
@@ -227,8 +234,16 @@ func (r *RawBulk) Float(v float64) {
 		r.fail(c, "%v has no SQL Server form", v)
 		return
 	}
+	if c.ti.TypeId == typeFltN {
+		r.row = append(r.row, byte(size))
+	}
 	if size == 4 {
-		r.row = binary.LittleEndian.AppendUint32(r.row, math.Float32bits(float32(v)))
+		f := float32(v)
+		if math.IsInf(float64(f), 0) {
+			r.fail(c, "%v is out of real range", v)
+			return
+		}
+		r.row = binary.LittleEndian.AppendUint32(r.row, math.Float32bits(f))
 	} else {
 		r.row = binary.LittleEndian.AppendUint64(r.row, math.Float64bits(v))
 	}
@@ -316,6 +331,10 @@ func (r *RawBulk) String(s string) {
 	if c == nil {
 		return
 	}
+	r.appendString(c, s)
+}
+
+func (r *RawBulk) appendString(c *RawColumn, s string) {
 	switch c.ti.TypeId {
 	case typeNVarChar, typeNChar, typeXml:
 		r.appendVar(c, func(dst []byte) []byte { return appendUTF16LE(dst, s) })
@@ -330,7 +349,8 @@ func (r *RawBulk) String(s string) {
 			r.fail(c, "%q is not representable in the column's code page", s)
 		}
 	case typeText:
-		b, ok := cp.UTF8ToCharset(nil, c.ti.Collation, s)
+		// Non-nil, so "" is an empty value: the writer sends nil as NULL.
+		b, ok := cp.UTF8ToCharset([]byte{}, c.ti.Collation, s)
 		if !ok {
 			r.fail(c, "%q is not representable in the column's code page", s)
 			return
@@ -351,6 +371,12 @@ func (r *RawBulk) Bytes(v []byte) {
 	}
 	switch c.ti.TypeId {
 	case typeBigVarBin, typeBigBinary:
+		// Checked before the copy, which a rejected value would otherwise
+		// leave allocated in the row buffer.
+		if limit, _ := valueLimit(&c.ti); len(v) > limit {
+			r.fail(c, "%d-byte value exceeds the column's %d bytes", len(v), limit)
+			return
+		}
 		r.appendVar(c, func(dst []byte) []byte { return append(dst, v...) })
 	default:
 		r.fail(c, "not a binary column")
@@ -449,6 +475,18 @@ func (r *RawBulk) DateTimeOffset(days, nanos int64, offsetMinutes int16) {
 		r.fail(c, "offset %d minutes is out of range", offsetMinutes)
 		return
 	}
+	// The server also checks the local date the offset displays.
+	localDays := days
+	switch local := nanos - nanos%pow10i64[9-int(c.ti.Scale)] + int64(offsetMinutes)*60e9; {
+	case local < 0:
+		localDays--
+	case local >= dayNanos:
+		localDays++
+	}
+	if localDays < 0 || localDays > maxDays {
+		r.fail(c, "local time at offset %d minutes is outside 0001-01-01 to 9999-12-31", offsetMinutes)
+		return
+	}
 	n := calcTimeSize(int(c.ti.Scale))
 	r.row = append(r.row, byte(n+5))
 	r.row = appendTimeUnits(r.row, nanos, int(c.ti.Scale), n)
@@ -459,6 +497,8 @@ func (r *RawBulk) DateTimeOffset(days, nanos int64, offsetMinutes int16) {
 // maxDays is 9999-12-31 as days since 0001-01-01.
 const maxDays = 3652058
 
+const dayNanos = 86400e9
+
 func (r *RawBulk) checkDays(c *RawColumn, days int64) bool {
 	if days < 0 || days > maxDays {
 		r.fail(c, "day %d is outside 0001-01-01 to 9999-12-31", days)
@@ -468,7 +508,7 @@ func (r *RawBulk) checkDays(c *RawColumn, days int64) bool {
 }
 
 func (r *RawBulk) checkNanos(c *RawColumn, nanos int64) bool {
-	if nanos < 0 || nanos >= 86400*1e9 {
+	if nanos < 0 || nanos >= dayNanos {
 		r.fail(c, "%d nanoseconds is not a time of day", nanos)
 		return false
 	}
@@ -492,11 +532,32 @@ func appendTimeUnits(dst []byte, nanos int64, scale, n int) []byte {
 var pow10i64 = [10]int64{1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9}
 
 // Value appends v through Bulk.AddRow's conversion, for column types the
-// typed methods do not cover. It allocates as AddRow does.
+// typed methods do not cover. It allocates as AddRow does. A string, or a
+// driver.Valuer such as sql.NullString that yields one, for a varchar, char or
+// text column is encoded for the column's code page, as String does.
 func (r *RawBulk) Value(v any) {
 	c := r.next()
 	if c == nil {
 		return
+	}
+	switch c.ti.TypeId {
+	case typeBigVarChar, typeBigChar, typeText:
+		if valuer, ok := v.(driver.Valuer); ok {
+			dv, err := driver.DefaultParameterConverter.ConvertValue(valuer)
+			if err != nil {
+				r.err = fmt.Errorf("mssql: raw bulk column %q: %w", c.Name, err)
+				return
+			}
+			if dv == nil {
+				r.appendNull(c)
+				return
+			}
+			v = dv
+		}
+		if s, ok := v.(string); ok {
+			r.appendString(c, s)
+			return
+		}
 	}
 	r.appendParam(c, v)
 }
@@ -508,14 +569,41 @@ func (r *RawBulk) appendParam(c *RawColumn, v any) {
 		r.err = fmt.Errorf("mssql: raw bulk column %q: %w", c.Name, err)
 		return
 	}
+	if p.buffer != nil {
+		if limit, ok := valueLimit(&col.ti); ok && len(p.buffer) > limit {
+			r.fail(c, "%d-byte value exceeds the column's %d bytes", len(p.buffer), limit)
+			return
+		}
+	}
 	if col.ti.Writer == nil {
 		r.fail(c, "no writer for this column type")
 		return
 	}
+	at := len(r.row)
+	defer func() {
+		// A writer panics on a value its type cannot frame; record it for
+		// EndRow like any other bad value.
+		if p := recover(); p != nil {
+			r.row = r.row[:at]
+			r.fail(c, "%v", p)
+		}
+	}()
 	w := appendWriter{&r.row}
 	if err := col.ti.Writer(w, p.ti, p.buffer, r.bulk.cn.sess.encoding); err != nil {
 		r.err = fmt.Errorf("mssql: raw bulk column %q: %w", c.Name, err)
 	}
+}
+
+// valueLimit returns the most bytes a variable-length column's value can hold,
+// or ok false for a fixed-length type.
+func valueLimit(ti *typeInfo) (limit int, ok bool) {
+	switch {
+	case isPLP(ti), isLongLen(ti.TypeId):
+		return _MAX_PLP_LEN, true
+	case isShortLen(ti.TypeId), isByteLen(ti.TypeId):
+		return ti.Size, true
+	}
+	return 0, false
 }
 
 type appendWriter struct{ p *[]byte }
@@ -534,11 +622,16 @@ func (r *RawBulk) appendVar(c *RawColumn, encode func([]byte) []byte) {
 		r.row = append(r.row, 0, 0, 0, 0)
 		r.row = encode(r.row)
 		n := len(r.row) - at - 4
+		if n > _MAX_PLP_LEN {
+			r.row = r.row[:at-8]
+			r.fail(c, "%d-byte value exceeds the maximum LOB size of %d bytes", n, _MAX_PLP_LEN)
+			return
+		}
 		if n == 0 {
 			// An empty value is the terminator alone.
 			r.row = r.row[:at]
 		} else {
-			binary.LittleEndian.PutUint32(r.row[at:], uint32(n)) //nolint:gosec // bounded by memory
+			binary.LittleEndian.PutUint32(r.row[at:], uint32(n)) //nolint:gosec // checked against _MAX_PLP_LEN
 		}
 		r.row = binary.LittleEndian.AppendUint32(r.row, _PLP_TERMINATOR)
 		return
@@ -605,10 +698,22 @@ func (r *RawBulk) EndRow() error {
 func (r *RawBulk) EncodedCRC() uint32 { return r.crc }
 
 // Done finishes the bulk load and returns the row count the server reports.
+// It must follow a successful EndRow, or Begin: values appended to a row that
+// was never ended are an error, not dropped.
 func (r *RawBulk) Done() (int64, error) {
+	if r.done {
+		return 0, errors.New("mssql: raw bulk load already done")
+	}
 	if r.err != nil {
 		return 0, r.err
 	}
+	if r.col != 0 {
+		r.err = fmt.Errorf("mssql: raw bulk row has %d of %d values and was not ended", r.col, len(r.cols))
+		return 0, r.err
+	}
+	// Terminal from here on: a second Done must not send another terminator.
+	r.done = true
+	r.err = errors.New("mssql: raw bulk load already done")
 	return r.bulk.Done()
 }
 
