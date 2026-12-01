@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"math/bits"
 	"unicode/utf8"
@@ -43,7 +44,11 @@ type RawBulk struct {
 	col     int
 	err     error
 	started bool
+	crc     uint32
 }
+
+// castagnoli is the CRC-32C table EncodedCRC uses.
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // CreateRawBulk prepares a raw bulk load of columns into table. Nothing is
 // sent until Begin.
@@ -584,6 +589,7 @@ func (r *RawBulk) EndRow() error {
 		r.err = fmt.Errorf("mssql: raw bulk row has %d values, want %d", r.col, len(r.cols))
 		return r.err
 	}
+	r.crc = crc32.Update(r.crc, castagnoli, r.row)
 	if _, err := r.bulk.cn.sess.buf.Write(r.row); err != nil {
 		r.err = err
 		return err
@@ -593,6 +599,10 @@ func (r *RawBulk) EndRow() error {
 	r.col = 0
 	return nil
 }
+
+// EncodedCRC returns the CRC-32C (Castagnoli) of every row's bytes as EndRow
+// handed them to the connection, from the row token through the last value.
+func (r *RawBulk) EncodedCRC() uint32 { return r.crc }
 
 // Done finishes the bulk load and returns the row count the server reports.
 func (r *RawBulk) Done() (int64, error) {

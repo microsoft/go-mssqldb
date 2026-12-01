@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"math/big"
 	"strings"
@@ -371,5 +372,34 @@ func TestRawBulkCodePages(t *testing.T) {
 	}
 	if err := reject("a", "b", "c", "d", "e", "日本", "f"); err == nil || !strings.Contains(err.Error(), "not representable") {
 		t.Fatalf("unmappable text: err = %v", err)
+	}
+}
+
+// captureTransport records what a tdsBuffer flushes.
+type captureTransport struct{ bytes.Buffer }
+
+func (*captureTransport) Close() error { return nil }
+
+// TestRawBulkEncodedCRC checks EncodedCRC against the bytes EndRow actually
+// hands the connection, captured below the TDS packet framing.
+func TestRawBulkEncodedCRC(t *testing.T) {
+	transport := &captureTransport{}
+	buf := newTdsBuffer(4096, transport)
+	buf.BeginPacket(packBulkLoadBCP, false)
+	r := rawBulkWith(rawBulkColumn("a", typeInfo{TypeId: typeIntN, Size: 4}), rawBulkColumn("s", typeInfo{TypeId: typeNVarChar, Size: 20}))
+	r.bulk = &Bulk{cn: &Conn{sess: &tdsSession{buf: buf}}}
+	for _, v := range []int64{1, 2, 3} {
+		r.Int(v)
+		r.String("x")
+		if err := r.EndRow(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := buf.FinishPacket(); err != nil {
+		t.Fatal(err)
+	}
+	rows := transport.Bytes()[headerSize:]
+	if got, want := r.EncodedCRC(), crc32.Checksum(rows, crc32.MakeTable(crc32.Castagnoli)); got != want {
+		t.Fatalf("EncodedCRC = %08x, CRC-32C of the %d sent bytes = %08x", got, len(rows), want)
 	}
 }
