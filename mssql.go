@@ -251,6 +251,41 @@ type Conn struct {
 	inTransaction bool
 
 	outs outputs
+
+	// pending holds the options CheckNamedValue removed from a request's
+	// arguments, until takeOptions installs them for that request.
+	pending []pendingOption
+}
+
+// pendingOption is an argument CheckNamedValue removed, such as RawRows,
+// identified with its request by the address of its slot in the argument
+// slice database/sql builds for that request and passes on to QueryContext
+// or ExecContext.
+type pendingOption struct {
+	nv      *driver.NamedValue
+	index   int
+	install func(*outputs)
+}
+
+// deferOption records an option for takeOptions to install when nv's request starts.
+func (c *Conn) deferOption(nv *driver.NamedValue, install func(*outputs)) {
+	c.pending = append(c.pending, pendingOption{nv: nv, index: nv.Ordinal - 1, install: install})
+}
+
+// takeOptions installs the pending options validated as part of args and drops
+// the rest: a request whose argument validation failed never starts, and its
+// options must not reach the next request.
+func (c *Conn) takeOptions(args []driver.NamedValue) {
+	pending := c.pending
+	c.pending = nil
+	// Removing an argument shortened args but kept its backing array, whose
+	// slot index still holds the address CheckNamedValue saw.
+	full := args[:cap(args)]
+	for _, p := range pending {
+		if p.index >= 0 && p.index < len(full) && &full[p.index] == p.nv {
+			p.install(&c.outs)
+		}
+	}
 }
 
 type outputs struct {
@@ -1338,6 +1373,7 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 
 func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	defer s.c.clearOuts()
+	s.c.takeOptions(args)
 
 	if !s.c.connectionGood {
 		return nil, driver.ErrBadConn
@@ -1351,6 +1387,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 
 func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	defer s.c.clearOuts()
+	s.c.takeOptions(args)
 
 	if !s.c.connectionGood {
 		return nil, driver.ErrBadConn

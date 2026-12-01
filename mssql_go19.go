@@ -146,19 +146,22 @@ func (c *Conn) CheckNamedValue(nv *driver.NamedValue) error {
 		return nil
 	case *ReturnStatus:
 		*v = 0 // By default the return value should be zero.
-		c.outs.returnStatus = v
+		c.deferOption(nv, func(o *outputs) { o.returnStatus = v })
 		return driver.ErrRemoveArgument
 	case TVP:
 		return nil
 	case *sqlexp.ReturnMessage:
 		sqlexp.ReturnMessageInit(v)
-		c.outs.msgq = v
+		c.deferOption(nv, func(o *outputs) { o.msgq = v })
 		return driver.ErrRemoveArgument
 	case RawRows:
 		if v.Handler == nil {
 			return errors.New("mssql: RawRows requires a Handler")
 		}
-		c.outs.raw = &rawReader{handler: v.Handler}
+		// Installed by takeOptions only when this request starts, so a later
+		// argument failing validation leaves no handler for the next request.
+		h := v.Handler
+		c.deferOption(nv, func(o *outputs) { o.raw = &rawReader{handler: h} })
 		return driver.ErrRemoveArgument
 	default:
 		var err error

@@ -90,7 +90,12 @@ func collation2charset(col Collation) *charsetMap {
 	return getcp1252()
 }
 
+// CharsetToUTF8 decodes s from the collation's encoding to UTF-8: unchanged for
+// a _UTF8 collation, else from its code page.
 func CharsetToUTF8(col Collation, s []byte) string {
+	if col.IsUTF8() {
+		return string(s)
+	}
 	cm := collation2charset(col)
 	if cm == nil {
 		return string(s)

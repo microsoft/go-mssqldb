@@ -24,20 +24,29 @@ import (
 // row. The connection, TLS, authentication, parameters, cancellation, errors
 // and Always Encrypted decryption behave exactly as for any other query.
 //
-//	rows, err := db.QueryContext(ctx, "SELECT a, b FROM t", mssql.RawRows{Handler: h})
+//	rows, err := db.QueryContext(ctx, "SELECT a FROM t; SELECT b FROM u", mssql.RawRows{Handler: h})
 //	if err != nil {
 //		return err
 //	}
-//	for rows.Next() {
-//		// Rows are delivered to h; Next only reports the end of the results.
+//	defer rows.Close()
+//	for {
+//		for rows.Next() {
+//			// Rows are delivered to h; Next only reports the end of a result set.
+//		}
+//		if !rows.NextResultSet() {
+//			break
+//		}
 //	}
 //	if err := rows.Err(); err != nil { // includes an error h returned
 //		return err
 //	}
-//	return rows.Close()
+//	// h has received every result set.
 //
-// Rows.Columns and Rows.ColumnTypes still describe each result set. Rows.Next
-// returns no rows, so Rows.Scan is not used.
+// Rows.Next returns false at the end of each result set, so a query that
+// returns several must advance through them with Rows.NextResultSet, as for
+// any other query; closing Rows earlier cancels the result sets not yet
+// delivered. Rows.Columns and Rows.ColumnTypes still describe each result set.
+// Rows.Next returns no rows, so Rows.Scan is not used.
 //
 // RawRows applies only to queries: Exec returns ErrRawRowsExec. It cannot be
 // combined with sqlexp.ReturnMessage; such a query returns
@@ -52,9 +61,11 @@ type RawRows struct {
 // time and in stream order. That goroutine reads the response independently of
 // the caller: it may call the handler as soon as the query is sent, before
 // QueryContext returns, and keeps calling it while the caller runs other code.
-// The caller may read state the handler writes only once Rows.Next has
-// returned false or Rows.Close has returned; both wait for the handler's calls
-// so far to finish. A handler must not use the same connection.
+// The caller may read state the handler writes for a result set once
+// Rows.Next has returned false at its end: the handler's calls for that result
+// set have then finished, but the next result set's calls may already be
+// running. All calls have finished once Rows.NextResultSet has returned false
+// or Rows.Close has returned. A handler must not use the same connection.
 //
 // An error returned by either method, or a panic, ends handler calls for the
 // query and is reported by Rows.Next (and Rows.Err) as a
@@ -180,8 +191,17 @@ func (c *RawColumn) lenErr(v []byte) error {
 }
 
 // DecodeString decodes a character value to UTF-8: by the column's collation
-// code page for non-Unicode types and from UCS-2 for Unicode types and xml.
+// code page for non-Unicode types, unchanged for a _UTF8 collation, and from
+// UCS-2 for Unicode types and xml.
 func (c *RawColumn) DecodeString(v []byte) (string, error) {
+	// A bounded column's value fits its declared length; (max) columns are
+	// bounded only by the LOB limit.
+	if c.ti.Size > 0 && !isPLP(&c.ti) && len(v) > c.ti.Size {
+		switch c.Type {
+		case TDSChar, TDSVarChar, TDSBigChar, TDSBigVarChar, TDSText, TDSNChar, TDSNVarChar, TDSNText:
+			return "", c.lenErr(v)
+		}
+	}
 	switch c.Type {
 	case TDSChar, TDSVarChar, TDSBigChar, TDSBigVarChar, TDSText:
 		return cp.CharsetToUTF8(c.ti.Collation, v), nil
@@ -191,12 +211,31 @@ func (c *RawColumn) DecodeString(v []byte) (string, error) {
 	return "", c.typeErr("a character type")
 }
 
+// width returns the value length a fixed-length type, or a nullable type of
+// fixed declared size, must have.
+func (c *RawColumn) width() int {
+	switch c.Type {
+	case TDSInt1, TDSBit:
+		return 1
+	case TDSInt2:
+		return 2
+	case TDSInt4, TDSFlt4, TDSMoney4, TDSDateTim4:
+		return 4
+	case TDSInt8, TDSFlt8, TDSMoney, TDSDateTime:
+		return 8
+	}
+	return c.ti.Size
+}
+
 // DecodeInt64 decodes a tinyint, smallint, int or bigint value.
 func (c *RawColumn) DecodeInt64(v []byte) (int64, error) {
 	switch c.Type {
 	case TDSInt1, TDSInt2, TDSInt4, TDSInt8, TDSIntN:
 	default:
 		return 0, c.typeErr("an integer type")
+	}
+	if len(v) != c.width() {
+		return 0, c.lenErr(v)
 	}
 	switch len(v) {
 	case 1:
@@ -217,6 +256,9 @@ func (c *RawColumn) DecodeFloat64(v []byte) (float64, error) {
 	case TDSFlt4, TDSFlt8, TDSFltN:
 	default:
 		return 0, c.typeErr("a floating-point type")
+	}
+	if len(v) != c.width() {
+		return 0, c.lenErr(v)
 	}
 	switch len(v) {
 	case 4:
@@ -243,11 +285,16 @@ func (c *RawColumn) DecodeBool(v []byte) (bool, error) {
 func (c *RawColumn) DecodeDecimal(v []byte) ([]byte, error) {
 	switch c.Type {
 	case TDSDecimal, TDSNumeric, TDSDecimalN, TDSNumericN:
-		if len(v) < 1 || (len(v)-1)%4 != 0 || len(v) > 17 {
+		// A sign byte and a 4, 8, 12 or 16 byte magnitude, which may be
+		// shorter than the precision's.
+		if len(v) < 5 || (len(v)-1)%4 != 0 || len(v) > 17 {
 			return nil, c.lenErr(v)
 		}
 		return decodeDecimal(c.Precision, c.Scale, v), nil
 	case TDSMoney, TDSMoney4, TDSMoneyN:
+		if len(v) != c.width() {
+			return nil, c.lenErr(v)
+		}
 		switch len(v) {
 		case 4:
 			return decodeMoney4(v), nil
@@ -271,18 +318,21 @@ func (c *RawColumn) DecodeTime(v []byte) (time.Time, error) {
 			return decodeDate(v, loc), nil
 		}
 	case TDSTimeN:
-		if n >= 3 && n <= 5 {
+		if c.Scale <= 7 && n == calcTimeSize(int(c.Scale)) {
 			return decodeTime(c.Scale, v, loc), nil
 		}
 	case TDSDateTime2N:
-		if n >= 6 && n <= 8 {
+		if c.Scale <= 7 && n == calcTimeSize(int(c.Scale))+3 {
 			return decodeDateTime2(c.Scale, v, loc), nil
 		}
 	case TDSDateTimeOffsetN:
-		if n >= 8 && n <= 10 {
+		if c.Scale <= 7 && n == calcTimeSize(int(c.Scale))+5 {
 			return decodeDateTimeOffset(c.Scale, v), nil
 		}
 	case TDSDateTim4, TDSDateTime, TDSDateTimeN:
+		if n != c.width() {
+			break
+		}
 		switch n {
 		case 4:
 			return decodeDateTim4(v, loc), nil
@@ -342,7 +392,11 @@ func (c *RawColumn) decodeVariant(v []byte) (val driver.Value, err error) {
 	stream = append(stream, v...)
 	r := &tdsBuffer{rbuf: stream, rsize: len(stream), final: true}
 	ti := c.ti
-	return readVariantTypeWithEncoding(&ti, r, nil, c.enc), nil
+	val = readVariantTypeWithEncoding(&ti, r, nil, c.enc)
+	if r.rpos != r.rsize {
+		return nil, fmt.Errorf("mssql: invalid sql_variant value for column %q: %d trailing bytes", c.Name, r.rsize-r.rpos)
+	}
+	return val, nil
 }
 
 // RawRow holds one row's values. Value bytes are as sent on the wire, after
@@ -379,10 +433,16 @@ func (r *RawRow) Value(i int) (v []byte, ok bool) {
 	if i > 0 {
 		start = r.ends[i-1]
 	}
-	return r.buf[start:r.ends[i]], true
+	// Cap the slice at its end so an append cannot overwrite the next value.
+	return r.buf[start:r.ends[i]:r.ends[i]], true
 }
 
 func (r *RawRow) reset(n int, discard bool) {
+	if r.buf == nil {
+		// Non-nil from the start, so an empty value is an empty slice rather
+		// than nil, as Rows.Scan returns it.
+		r.buf = make([]byte, 0, 64)
+	}
 	r.buf = r.buf[:0]
 	r.discard = discard
 	if cap(r.ends) < n {
@@ -394,20 +454,35 @@ func (r *RawRow) reset(n int, discard bool) {
 }
 
 // read appends the next n bytes of src to the row, or skips them when the row
-// is discarded. A value inside the current packet is copied directly.
+// is discarded. A value inside the current packet is copied directly; one that
+// spans packets grows the row as each packet arrives, so an untrusted length
+// does not allocate ahead of the bytes actually received.
 func (r *RawRow) read(src *tdsBuffer, n int) {
 	if r.discard {
 		skipRaw(src, n)
 		return
 	}
-	start := len(r.buf)
-	r.buf = slices.Grow(r.buf, n)[:start+n]
-	dst := r.buf[start:]
-	if src.rpos+n <= src.rsize {
-		src.rpos += copy(dst, src.rbuf[src.rpos:src.rpos+n])
+	if n <= src.rsize-src.rpos {
+		start := len(r.buf)
+		r.buf = slices.Grow(r.buf, n)[:start+n]
+		src.rpos += copy(r.buf[start:], src.rbuf[src.rpos:src.rpos+n])
 		return
 	}
-	src.ReadFull(dst)
+	for n > 0 {
+		if src.rpos == src.rsize {
+			if src.final {
+				badStreamPanicf("Unexpected end of stream reading %d bytes", n)
+			}
+			if err := src.readNextPacket(); err != nil {
+				badStreamPanic(err)
+			}
+			continue
+		}
+		k := min(n, src.rsize-src.rpos)
+		r.buf = append(r.buf, src.rbuf[src.rpos:src.rpos+k]...)
+		src.rpos += k
+		n -= k
+	}
 }
 
 // append adds bytes that did not come straight from the stream, such as a
@@ -549,12 +624,13 @@ func (rr *rawReader) deliver(ctx context.Context, sess *tdsSession, columns []co
 // readRawEncrypted reads an Always Encrypted value and appends its plaintext.
 // A NULL is sent unencrypted. A discarded row skips the decryption.
 func readRawEncrypted(ctx context.Context, r *tdsBuffer, s *tdsSession, col *columnStruct, row *RawRow) (null bool, err error) {
+	if row.discard {
+		// Skip the ciphertext by its wire framing without buffering it.
+		return rawValueReaderFor(&col.ti)(r, &col.ti, row), nil
+	}
 	content := col.ti.Reader(&col.ti, r, nil, s.encoding)
 	if content == nil {
 		return true, nil
-	}
-	if row.discard {
-		return false, nil
 	}
 	buffer, err := decryptColumn(ctx, col, s, content)
 	if err != nil {
@@ -685,15 +761,22 @@ func readRawPLP(r *tdsBuffer, _ *typeInfo, row *RawRow) bool {
 	if size != _UNKNOWN_PLP_LEN && size > _MAX_PLP_LEN {
 		badStreamPanicf("PLP length %d exceeds the maximum LOB size of %d bytes", size, uint64(_MAX_PLP_LEN))
 	}
+	known := size != _UNKNOWN_PLP_LEN
 	var total uint64
 	for {
 		chunk := uint64(r.uint32())
 		if chunk == 0 {
+			if known && total != size {
+				badStreamPanicf("PLP value of advertised length %d ended after %d bytes", size, total)
+			}
 			return false
 		}
 		total += chunk
 		if total > _MAX_PLP_LEN {
 			badStreamPanicf("PLP value exceeds the maximum LOB size of %d bytes", uint64(_MAX_PLP_LEN))
+		}
+		if known && total > size {
+			badStreamPanicf("PLP chunks exceed the advertised length %d", size)
 		}
 		row.read(r, int(chunk))
 	}

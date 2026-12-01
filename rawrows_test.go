@@ -166,7 +166,9 @@ func TestReadRawValueMalformed(t *testing.T) {
 		{"shortlen over declared", typeInfo{TypeId: typeBigVarChar, Size: 2}, cat(le16(3), []byte("abc")), "Invalid length 3"},
 		{"plp over max", typeInfo{TypeId: typeBigVarBin, Size: 0xffff}, le64(_MAX_PLP_LEN + 1), "exceeds the maximum LOB size"},
 		{"plp chunks over max", typeInfo{TypeId: typeBigVarBin, Size: 0xffff}, cat(le64(_UNKNOWN_PLP_LEN), le32(0xffffffff)), "exceeds the maximum LOB size"},
-		{"plp truncated", typeInfo{TypeId: typeBigVarBin, Size: 0xffff}, cat(le64(4), le32(4), []byte("ab")), "EOF"},
+		{"plp truncated", typeInfo{TypeId: typeBigVarBin, Size: 0xffff}, cat(le64(4), le32(4), []byte("ab")), "Unexpected end of stream"},
+		{"plp short of advertised", typeInfo{TypeId: typeBigVarBin, Size: 0xffff}, cat(le64(4), le32(2), []byte("ab"), le32(0)), "ended after 2 bytes"},
+		{"plp over advertised", typeInfo{TypeId: typeBigVarBin, Size: 0xffff}, cat(le64(1), le32(2), []byte("ab"), le32(0)), "exceed the advertised length"},
 		{"text negative", typeInfo{TypeId: typeText}, cat([]byte{1, 0}, le64(0), le32(0xfffffffe)), "Invalid text/image length"},
 		{"variant short", typeInfo{TypeId: typeVariant}, le32(1), "Invalid sql_variant length"},
 		{"variant long", typeInfo{TypeId: typeVariant}, le32(maxVariantLen + 1), "Invalid sql_variant length"},
@@ -306,13 +308,14 @@ func TestProcessSingleResponseRawRows(t *testing.T) {
 
 func TestProcessSingleResponseRawRowsHandlerFailure(t *testing.T) {
 	tests := []struct {
-		name string
-		h    *recordingHandler
-		want string
+		name  string
+		h     *recordingHandler
+		want  string
+		calls int // Row calls expected
 	}{
-		{"row error", &recordingHandler{failRow: 1}, "stop"},
-		{"row panic", &recordingHandler{panicRow: 1}, "panic: boom"},
-		{"columns error", &recordingHandler{failCols: errors.New("no")}, "no"},
+		{"row error", &recordingHandler{failRow: 1}, "stop", 1},
+		{"row panic", &recordingHandler{panicRow: 1}, "panic: boom", 1},
+		{"columns error", &recordingHandler{failCols: errors.New("no")}, "no", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -340,8 +343,8 @@ func TestProcessSingleResponseRawRowsHandlerFailure(t *testing.T) {
 			if !sawDone {
 				t.Fatal("stream not read through to DONE after the handler failed")
 			}
-			if tt.h.rowsCalls > 1 {
-				t.Fatalf("handler called for %d rows after failing", tt.h.rowsCalls)
+			if tt.h.rowsCalls != tt.calls {
+				t.Fatalf("handler called for %d rows, want %d", tt.h.rowsCalls, tt.calls)
 			}
 		})
 	}
@@ -352,12 +355,59 @@ func TestCheckNamedValueRawRows(t *testing.T) {
 	if err := c.CheckNamedValue(&driver.NamedValue{Value: RawRows{}}); err == nil || err == driver.ErrRemoveArgument {
 		t.Fatalf("RawRows without a handler: err = %v, want an error", err)
 	}
+	// As database/sql does: RawRows first, removed, and the next argument
+	// checked in its slot.
 	h := &recordingHandler{}
-	if err := c.CheckNamedValue(&driver.NamedValue{Value: RawRows{Handler: h}}); err != driver.ErrRemoveArgument {
+	args := make([]driver.NamedValue, 2)
+	args[0] = driver.NamedValue{Ordinal: 1, Value: RawRows{Handler: h}}
+	if err := c.CheckNamedValue(&args[0]); err != driver.ErrRemoveArgument {
 		t.Fatalf("err = %v, want driver.ErrRemoveArgument", err)
 	}
+	if c.outs.raw != nil {
+		t.Fatal("handler installed before the request started")
+	}
+	args = args[:1]
+	args[0] = driver.NamedValue{Ordinal: 1, Value: int64(5)}
+	if err := c.CheckNamedValue(&args[0]); err != nil {
+		t.Fatal(err)
+	}
+	c.takeOptions(args)
 	if c.outs.raw == nil || c.outs.raw.handler != h {
-		t.Fatal("handler not recorded for the query")
+		t.Fatal("handler not installed for its request")
+	}
+}
+
+// TestRawRowsNotLeakedByFailedValidation checks that a RawRows option whose
+// request failed argument validation, and so never started, does not reach the
+// connection's next request.
+func TestRawRowsNotLeakedByFailedValidation(t *testing.T) {
+	c := &Conn{}
+	failed := []driver.NamedValue{{Ordinal: 1, Value: RawRows{Handler: &recordingHandler{}}}}
+	if err := c.CheckNamedValue(&failed[0]); err != driver.ErrRemoveArgument {
+		t.Fatal(err)
+	}
+	// database/sql stops here when a later argument fails conversion.
+	for _, next := range [][]driver.NamedValue{nil, make([]driver.NamedValue, 1)} {
+		c.takeOptions(next)
+		if c.outs.raw != nil {
+			t.Fatal("handler from a failed request installed for the next one")
+		}
+	}
+
+	// Likewise a ReturnMessage: a later query with RawRows alone must not
+	// see it and fail as if both were given.
+	msg := []driver.NamedValue{{Ordinal: 1, Value: &sqlexp.ReturnMessage{}}}
+	if err := c.CheckNamedValue(&msg[0]); err != driver.ErrRemoveArgument {
+		t.Fatal(err)
+	}
+	next := make([]driver.NamedValue, 1)
+	next[0] = driver.NamedValue{Ordinal: 1, Value: RawRows{Handler: &recordingHandler{}}}
+	if err := c.CheckNamedValue(&next[0]); err != driver.ErrRemoveArgument {
+		t.Fatal(err)
+	}
+	c.takeOptions(next[:0])
+	if c.outs.msgq != nil || c.outs.raw == nil {
+		t.Fatalf("outputs after a failed ReturnMessage request: msgq %v, raw %v", c.outs.msgq, c.outs.raw)
 	}
 }
 
@@ -388,6 +438,17 @@ func TestRawColumnDecodeString(t *testing.T) {
 	nvarchar := RawColumn{Name: "n", Type: TDSNVarChar}
 	if s, err := nvarchar.DecodeString(utf16le("日本")); err != nil || s != "日本" {
 		t.Fatalf("nvarchar = %q, %v", s, err)
+	}
+	utf8col := RawColumn{Name: "u", Type: TDSBigVarChar, ti: typeInfo{Collation: cp.Collation{LcidAndFlags: 0x0409 | 1<<26, SortId: 0}}}
+	if s, err := utf8col.DecodeString([]byte("caf\xc3\xa9")); err != nil || s != "café" {
+		t.Fatalf("_UTF8 varchar = %q, %v", s, err)
+	}
+	bounded := RawColumn{Name: "b", Type: TDSBigVarChar, ti: typeInfo{TypeId: typeBigVarChar, Size: 2, Collation: cp1252}}
+	if _, err := bounded.DecodeString([]byte("abc")); err == nil {
+		t.Fatal("varchar(2) decoded a 3-byte value")
+	}
+	if s, err := bounded.DecodeString([]byte("a")); err != nil || s != "a" {
+		t.Fatalf("varchar(2) = %q, %v", s, err)
 	}
 	if _, err := (&RawColumn{Name: "i", Type: TDSInt4}).DecodeString(nil); err == nil {
 		t.Fatal("decoding an int column as a string succeeded")
@@ -493,6 +554,20 @@ func TestRawRowsAlwaysEncrypted(t *testing.T) {
 		t.Fatalf("rows = %v, want plaintext 42 then NULL", h.rows)
 	}
 
+	// After the handler fails, an encrypted value is skipped by its framing:
+	// not decrypted, so even corrupted ciphertext reports no error.
+	rr.failed = true
+	junk := bytes.Repeat([]byte{0xee}, len(ciphertext))
+	sess = newSession()
+	sess.buf = rawBuf(cat(le16(uint16(len(junk))), junk))
+	if !rr.deliver(context.Background(), sess, cols, false, ch) || len(ch) != 0 || sess.buf.rpos != sess.buf.rsize {
+		t.Fatal("discarded encrypted value not skipped cleanly")
+	}
+	if len(rr.row.buf) != 0 || len(h.rows) != 2 {
+		t.Fatal("discarded encrypted value kept or delivered")
+	}
+	rr.failed = false
+
 	// A corrupted value fails decryption and ends the response.
 	bad := append([]byte(nil), ciphertext...)
 	bad[len(bad)-1] ^= 0xff
@@ -501,7 +576,12 @@ func TestRawRowsAlwaysEncrypted(t *testing.T) {
 	if rr.deliver(context.Background(), sess, cols, false, ch) {
 		t.Fatal("deliver continued after a decryption failure")
 	}
-	if err, ok := (<-ch).(error); !ok || err == nil {
+	select {
+	case tok := <-ch:
+		if err, ok := tok.(error); !ok || err == nil {
+			t.Fatalf("token %v sent for the decryption failure, want an error", tok)
+		}
+	default:
 		t.Fatal("no error sent for the decryption failure")
 	}
 }
@@ -636,6 +716,13 @@ func TestRawRowReadAcrossPackets(t *testing.T) {
 		}
 	}
 
+	// An append to one value cannot overwrite the next.
+	v0, _ := row.Value(0)
+	_ = append(v0, '!')
+	if v, _ := row.Value(1); string(v) != "xy" {
+		t.Fatalf("append to value 0 changed value 1 to %q", v)
+	}
+
 	// A discarded row skips the same bytes without keeping them.
 	row.reset(2, true)
 	r = multiPacketBuf(t, chunks...)
@@ -646,6 +733,44 @@ func TestRawRowReadAcrossPackets(t *testing.T) {
 	}
 	if r.rpos != r.rsize || !r.final {
 		t.Fatal("discarded row did not consume the stream")
+	}
+}
+
+// TestRawRowReadGrowsWithPackets checks that a value spanning packets does not
+// allocate its advertised length before the bytes arrive.
+func TestRawRowReadGrowsWithPackets(t *testing.T) {
+	const advertised = 1 << 30
+	ti := typeInfo{TypeId: typeBigVarBin, Size: 0xffff}
+	r := multiPacketBuf(t, cat(le64(_UNKNOWN_PLP_LEN), le32(advertised), []byte("ab")), []byte("cd"))
+	var row RawRow
+	row.reset(1, false)
+	func() {
+		defer func() {
+			if p := recover(); p == nil || !strings.Contains(fmtPanic(p), "Unexpected end of stream") {
+				t.Fatalf("panic %v, want an end-of-stream error", p)
+			}
+		}()
+		readRawValue(r, &ti, &row)
+	}()
+	if cap(row.buf) >= advertised {
+		t.Fatalf("row grew to %d bytes for a 4-byte stream", cap(row.buf))
+	}
+}
+
+// TestRawRowEmptyValue checks that an empty non-NULL value is an empty slice,
+// not nil, even as a row's first value.
+func TestRawRowEmptyValue(t *testing.T) {
+	ti := typeInfo{TypeId: typeBigVarBin, Size: 10}
+	var row RawRow
+	row.reset(1, false)
+	row.end(0, readRawValue(rawBuf(le16(0)), &ti, &row))
+	v, ok := row.Value(0)
+	if !ok || v == nil {
+		t.Fatalf("Value = %#v, %v; want a non-nil empty slice", v, ok)
+	}
+	got, err := (&RawColumn{Type: TDSBigVarBin}).DecodeValue(v)
+	if b, _ := got.([]byte); err != nil || b == nil {
+		t.Fatalf("DecodeValue = %#v, %v; want a non-nil empty slice", got, err)
 	}
 }
 
@@ -689,8 +814,8 @@ func TestRawReaderSkipsAfterFailure(t *testing.T) {
 }
 
 func TestRawColumnDecode(t *testing.T) {
-	col := func(typ TDSType, prec, scale uint8) *RawColumn {
-		return &RawColumn{Name: "c", Type: typ, Precision: prec, Scale: scale, ti: typeInfo{TypeId: uint8(typ), Prec: prec, Scale: scale}}
+	col := func(typ TDSType, size int, prec, scale uint8) *RawColumn {
+		return &RawColumn{Name: "c", Type: typ, Size: size, Precision: prec, Scale: scale, ti: typeInfo{TypeId: uint8(typ), Size: size, Prec: prec, Scale: scale}}
 	}
 	day2 := time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC)
 	tests := []struct {
@@ -699,26 +824,26 @@ func TestRawColumnDecode(t *testing.T) {
 		v    []byte
 		want driver.Value
 	}{
-		{"tinyint", col(TDSInt1, 0, 0), []byte{200}, int64(200)},
-		{"smallint", col(TDSInt2, 0, 0), le16(0xfffe), int64(-2)},
-		{"intn", col(TDSIntN, 0, 0), le32(0xfffffffb), int64(-5)},
-		{"bigint", col(TDSInt8, 0, 0), le64(1 << 40), int64(1 << 40)},
-		{"real", col(TDSFlt4, 0, 0), le32(math.Float32bits(1.5)), float64(1.5)},
-		{"float", col(TDSFltN, 0, 0), le64(math.Float64bits(-2.25)), float64(-2.25)},
-		{"bit", col(TDSBitN, 0, 0), []byte{1}, true},
-		{"decimal", col(TDSDecimalN, 15, 2), cat([]byte{0}, le32(1234)), []byte("-12.34")},
-		{"money", col(TDSMoney, 0, 0), cat(le32(0), le32(123400)), decodeMoney(cat(le32(0), le32(123400)))},
-		{"smallmoney", col(TDSMoneyN, 0, 0), le32(5), decodeMoney4(le32(5))},
-		{"date", col(TDSDateN, 0, 0), []byte{1, 0, 0}, day2},
-		{"datetime2", col(TDSDateTime2N, 0, 7), cat([]byte{0, 0, 0, 0, 0}, []byte{1, 0, 0}), day2},
-		{"datetime", col(TDSDateTime, 0, 0), cat(le32(1), le32(0)), decodeDateTime(cat(le32(1), le32(0)), time.UTC)},
-		{"datetimeoffset", col(TDSDateTimeOffsetN, 0, 0), cat([]byte{0, 0, 0}, []byte{1, 0, 0}, le16(60)),
+		{"tinyint", col(TDSInt1, 0, 0, 0), []byte{200}, int64(200)},
+		{"smallint", col(TDSInt2, 0, 0, 0), le16(0xfffe), int64(-2)},
+		{"intn", col(TDSIntN, 4, 0, 0), le32(0xfffffffb), int64(-5)},
+		{"bigint", col(TDSInt8, 0, 0, 0), le64(1 << 40), int64(1 << 40)},
+		{"real", col(TDSFlt4, 0, 0, 0), le32(math.Float32bits(1.5)), float64(1.5)},
+		{"float", col(TDSFltN, 8, 0, 0), le64(math.Float64bits(-2.25)), float64(-2.25)},
+		{"bit", col(TDSBitN, 0, 0, 0), []byte{1}, true},
+		{"decimal", col(TDSDecimalN, 9, 15, 2), cat([]byte{0}, le32(1234)), []byte("-12.34")},
+		{"money", col(TDSMoney, 0, 0, 0), cat(le32(0), le32(123400)), decodeMoney(cat(le32(0), le32(123400)))},
+		{"smallmoney", col(TDSMoneyN, 4, 0, 0), le32(5), decodeMoney4(le32(5))},
+		{"date", col(TDSDateN, 3, 0, 0), []byte{1, 0, 0}, day2},
+		{"datetime2", col(TDSDateTime2N, 8, 0, 7), cat([]byte{0, 0, 0, 0, 0}, []byte{1, 0, 0}), day2},
+		{"datetime", col(TDSDateTime, 0, 0, 0), cat(le32(1), le32(0)), decodeDateTime(cat(le32(1), le32(0)), time.UTC)},
+		{"datetimeoffset", col(TDSDateTimeOffsetN, 8, 0, 0), cat([]byte{0, 0, 0}, []byte{1, 0, 0}, le16(60)),
 			decodeDateTimeOffset(0, cat([]byte{0, 0, 0}, []byte{1, 0, 0}, le16(60)))},
-		{"nvarchar", col(TDSNVarChar, 0, 0), utf16le("hé"), "hé"},
-		{"guid", col(TDSGuid, 0, 0), bytes.Repeat([]byte{9}, 16), bytes.Repeat([]byte{9}, 16)},
-		{"varbinary", col(TDSBigVarBin, 0, 0), []byte{1, 2}, []byte{1, 2}},
-		{"variant int", col(TDSVariant, 0, 0), cat([]byte{typeInt4, 0}, le32(5)), int64(5)},
-		{"null type", col(TDSNull, 0, 0), nil, nil},
+		{"nvarchar", col(TDSNVarChar, 0, 0, 0), utf16le("hé"), "hé"},
+		{"guid", col(TDSGuid, 0, 0, 0), bytes.Repeat([]byte{9}, 16), bytes.Repeat([]byte{9}, 16)},
+		{"varbinary", col(TDSBigVarBin, 0, 0, 0), []byte{1, 2}, []byte{1, 2}},
+		{"variant int", col(TDSVariant, 0, 0, 0), cat([]byte{typeInt4, 0}, le32(5)), int64(5)},
+		{"null type", col(TDSNull, 0, 0, 0), nil, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -758,8 +883,33 @@ func TestRawColumnDecodeErrors(t *testing.T) {
 			_, err := (&RawColumn{Type: TDSVariant}).DecodeValue([]byte{typeInt4, 0})
 			return err
 		}},
+		{"variant trailing bytes", func() error {
+			_, err := (&RawColumn{Type: TDSVariant}).DecodeValue(cat([]byte{typeInt4, 0}, le32(5), []byte{0}))
+			return err
+		}},
 		{"variant bad type", func() error { _, err := (&RawColumn{Type: TDSVariant}).DecodeValue([]byte{0xff, 0, 1}); return err }},
 		{"unknown type", func() error { _, err := (&RawColumn{Type: 0xff}).DecodeValue(nil); return err }},
+		{"int4 one byte", func() error { _, err := (&RawColumn{Type: TDSInt4}).DecodeInt64([]byte{1}); return err }},
+		{"intn wider than declared", func() error {
+			_, err := (&RawColumn{Type: TDSIntN, ti: typeInfo{Size: 4}}).DecodeInt64(le64(1))
+			return err
+		}},
+		{"float8 four bytes", func() error { _, err := (&RawColumn{Type: TDSFlt8}).DecodeFloat64(le32(1)); return err }},
+		{"decimal sign only", func() error { _, err := (&RawColumn{Type: TDSDecimalN}).DecodeDecimal([]byte{1}); return err }},
+		{"money four bytes", func() error { _, err := (&RawColumn{Type: TDSMoney}).DecodeDecimal(le32(1)); return err }},
+		{"time scale mismatch", func() error {
+			_, err := (&RawColumn{Type: TDSTimeN, Scale: 7}).DecodeTime([]byte{1, 2, 3})
+			return err
+		}},
+		{"datetime2 scale mismatch", func() error {
+			_, err := (&RawColumn{Type: TDSDateTime2N, Scale: 0}).DecodeTime(make([]byte, 8))
+			return err
+		}},
+		{"datetimeoffset scale mismatch", func() error {
+			_, err := (&RawColumn{Type: TDSDateTimeOffsetN, Scale: 7}).DecodeTime(make([]byte, 8))
+			return err
+		}},
+		{"datetime four bytes", func() error { _, err := (&RawColumn{Type: TDSDateTime}).DecodeTime(le32(1)); return err }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
