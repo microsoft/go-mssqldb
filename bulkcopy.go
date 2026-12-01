@@ -5,7 +5,9 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"strconv"
@@ -34,6 +36,11 @@ type Bulk struct {
 	headerSent bool
 	Options    BulkOptions
 	Debug      bool
+
+	// collations declares each non-Unicode character column's collation in
+	// the INSERT BULK statement, so the server reads its bytes in the
+	// column's own code page rather than the database default's.
+	collations bool
 }
 type BulkOptions struct {
 	CheckConstraints  bool
@@ -102,6 +109,13 @@ func (b *Bulk) sendBulkCommand(ctx context.Context) (err error) {
 		}
 	}
 
+	var collations map[string]string
+	if b.collations {
+		if collations, err = b.charCollations(ctx); err != nil {
+			return err
+		}
+	}
+
 	//create the bulk command
 
 	//columns definitions
@@ -112,6 +126,9 @@ func (b *Bulk) sendBulkCommand(ctx context.Context) (err error) {
 			col_defs.WriteString(", ")
 		}
 		col_defs.WriteString(q.ID(col.ColName) + " " + makeDecl(col.ti))
+		if name, ok := collations[col.ColName]; ok {
+			col_defs.WriteString(" COLLATE " + name)
+		}
 	}
 
 	//options
@@ -361,6 +378,66 @@ func (b *Bulk) getMetadata(ctx context.Context) (err error) {
 	}
 
 	return rows.Close()
+}
+
+// charCollations returns the collation name of each non-Unicode character
+// column in the load, or nil when the load has none.
+func (b *Bulk) charCollations(ctx context.Context) (map[string]string, error) {
+	need := false
+	for _, col := range b.bulkColumns {
+		switch col.ti.TypeId {
+		case typeBigVarChar, typeBigChar, typeVarChar, typeChar, typeText:
+			need = true
+		}
+	}
+	if !need {
+		return nil, nil
+	}
+	quotedTable, err := quoteObjectName(b.tablename)
+	if err != nil {
+		return nil, err
+	}
+	stmt, err := b.cn.prepareContext(ctx, "SELECT name, collation_name FROM sys.dm_exec_describe_first_result_set(@p1, NULL, 0) WHERE collation_name IS NOT NULL")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := stmt.queryContext(ctx, []namedValue{{Ordinal: 1, Value: "SELECT * FROM " + quotedTable}})
+	if err != nil {
+		return nil, fmt.Errorf("get column collations failed: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	dest := make([]driver.Value, 2)
+	for {
+		if err := rows.Next(dest); err != nil {
+			if errors.Is(err, io.EOF) {
+				return out, nil
+			}
+			return nil, fmt.Errorf("get column collations failed: %w", err)
+		}
+		name, _ := dest[0].(string)
+		collation, _ := dest[1].(string)
+		if !validCollationName(collation) {
+			return nil, fmt.Errorf("mssql: column %s has unexpected collation %q", name, collation)
+		}
+		out[name] = collation
+	}
+}
+
+// validCollationName reports whether s can be spliced into a COLLATE clause.
+// Collation names are letters, digits and underscores.
+func validCollationName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r == '_', r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Bulk) makeParam(val DataValue, col columnStruct) (res param, err error) {

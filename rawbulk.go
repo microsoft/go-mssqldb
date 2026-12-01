@@ -8,6 +8,8 @@ import (
 	"math"
 	"math/bits"
 	"unicode/utf8"
+
+	"github.com/microsoft/go-mssqldb/internal/cp"
 )
 
 // RawBulk streams rows into a table through INSERT BULK, like Bulk, with each
@@ -48,6 +50,7 @@ type RawBulk struct {
 func (c *Conn) CreateRawBulk(ctx context.Context, table string, columns []string, options BulkOptions) *RawBulk {
 	b := c.CreateBulkContext(ctx, table, columns)
 	b.Options = options
+	b.collations = true
 	return &RawBulk{bulk: b}
 }
 
@@ -298,9 +301,11 @@ var pow10x128 = func() (t [39][2]uint64) {
 	return
 }()
 
-// String appends UTF-8 text to an nvarchar, nchar, varchar, char or xml
-// column. Unicode columns receive it as UTF-16. Non-Unicode columns receive
-// the bytes unchanged, which their collation's code page must accept.
+// String appends UTF-8 text to an nvarchar, nchar, varchar, char, xml, text or
+// ntext column. Unicode columns receive it as UTF-16. Non-Unicode columns receive it
+// in their collation's encoding, the code page or UTF-8 for a _UTF8
+// collation. Text the code page cannot represent is an error, where a server
+// conversion would store '?'.
 func (r *RawBulk) String(s string) {
 	c := r.next()
 	if c == nil {
@@ -310,7 +315,24 @@ func (r *RawBulk) String(s string) {
 	case typeNVarChar, typeNChar, typeXml:
 		r.appendVar(c, func(dst []byte) []byte { return appendUTF16LE(dst, s) })
 	case typeBigVarChar, typeBigChar:
-		r.appendVar(c, func(dst []byte) []byte { return append(dst, s...) })
+		ok := true
+		r.appendVar(c, func(dst []byte) []byte {
+			var out []byte
+			out, ok = cp.UTF8ToCharset(dst, c.ti.Collation, s)
+			return out
+		})
+		if !ok && r.err == nil {
+			r.fail(c, "%q is not representable in the column's code page", s)
+		}
+	case typeText:
+		b, ok := cp.UTF8ToCharset(nil, c.ti.Collation, s)
+		if !ok {
+			r.fail(c, "%q is not representable in the column's code page", s)
+			return
+		}
+		r.appendParam(c, b)
+	case typeNText:
+		r.appendParam(c, s)
 	default:
 		r.fail(c, "not a character column")
 	}

@@ -3,6 +3,8 @@ package mssql
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"math"
 	"math/big"
@@ -298,5 +300,76 @@ func BenchmarkBulkEncode(b *testing.B) {
 			}
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rows), "ns/row")
 		})
+	}
+}
+
+// TestRawBulkCodePages loads text into varchar columns of several code pages
+// and a _UTF8 collation, none of them the database default, and rejects text
+// a code page cannot hold rather than storing '?'.
+func TestRawBulkCodePages(t *testing.T) {
+	conn, logger := open(t)
+	defer conn.Close()
+	defer logger.StopLogging()
+	if dsn := makeConnStr(t); strings.HasSuffix(strings.Split(dsn.Host, ":")[0], ".database.windows.net") {
+		t.Skip("TDS level bulk copy is not supported on Azure SQL Server")
+	}
+	ctx := context.Background()
+	c, err := conn.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, `CREATE TABLE ##cp (u varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
+		w varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS NULL, j varchar(20) COLLATE Japanese_CI_AS NULL,
+		g char(6) COLLATE Greek_CI_AS NULL, n nvarchar(20) NULL, tx text COLLATE Cyrillic_General_CI_AS NULL, ntx ntext NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"u", "w", "j", "g", "n", "tx", "ntx"}
+	loadOn := func(c *sql.Conn, values ...string) error {
+		return c.Raw(func(dc any) error {
+			rb := dc.(*Conn).CreateRawBulk(ctx, "##cp", names, BulkOptions{})
+			if _, err := rb.Begin(); err != nil {
+				return err
+			}
+			for _, v := range values {
+				rb.String(v)
+			}
+			if err := rb.EndRow(); err != nil {
+				return err
+			}
+			_, err := rb.Done()
+			return err
+		})
+	}
+	load := func(values ...string) error { return loadOn(c, values...) }
+	// A failed load leaves its session mid-statement, so each rejection gets
+	// its own.
+	reject := func(values ...string) error {
+		fresh, err := conn.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Close()
+		err = loadOn(fresh, values...)
+		_ = fresh.Raw(func(any) error { return driver.ErrBadConn })
+		return err
+	}
+	if err := load("héllo😀", "héllo€", "日本語ｱ", "αβγ", "ünï", "привет", "日本"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := c.QueryRowContext(ctx, `SELECT CONCAT_WS('|', CAST(u AS nvarchar(20)) COLLATE DATABASE_DEFAULT, CAST(w AS nvarchar(20)) COLLATE DATABASE_DEFAULT, CAST(j AS nvarchar(20)) COLLATE DATABASE_DEFAULT, CAST(g AS nvarchar(20)) COLLATE DATABASE_DEFAULT, n,
+		CAST(CAST(tx AS varchar(max)) AS nvarchar(max)) COLLATE DATABASE_DEFAULT, CAST(ntx AS nvarchar(max))) FROM ##cp`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "héllo😀|héllo€|日本語ｱ|αβγ   |ünï|привет|日本"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	defer func() { _, _ = c.ExecContext(ctx, "DROP TABLE ##cp") }()
+	if err := reject("a", "日本", "b", "c", "d", "e", "f"); err == nil || !strings.Contains(err.Error(), "not representable") {
+		t.Fatalf("unmappable varchar: err = %v", err)
+	}
+	if err := reject("a", "b", "c", "d", "e", "日本", "f"); err == nil || !strings.Contains(err.Error(), "not representable") {
+		t.Fatalf("unmappable text: err = %v", err)
 	}
 }
