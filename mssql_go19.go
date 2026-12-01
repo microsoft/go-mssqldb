@@ -216,7 +216,7 @@ func makeExplicitLengthParam(typeID byte, buf []byte, length int, null bool) (re
 	if typeID == typeNVarChar || typeID == typeNChar {
 		unit = 2
 	}
-	if typeID == typeNChar && length == MaxLength {
+	if typeID == typeNChar && (length < 1 || length > 4000) {
 		return res, errors.New("mssql: nchar parameter length must be between 1 and 4000")
 	}
 	if length != MaxLength && (length < 1 || length > 8000/unit) {
