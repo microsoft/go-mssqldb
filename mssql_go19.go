@@ -34,6 +34,41 @@ var _ driver.NamedValueChecker = &Conn{}
 // VarChar is used to encode a string parameter as VarChar instead of a sized NVarChar
 type VarChar string
 
+// MaxLength specifies a SQL MAX type for an explicit-length parameter.
+const MaxLength = -1
+
+// VarCharParam specifies the capacity of a varchar input parameter in bytes.
+// When Null is true, Value is ignored.
+type VarCharParam struct {
+	Value  string
+	Length int
+	Null   bool
+}
+
+// NVarCharParam specifies the capacity of an nvarchar input parameter in UTF-16 code units.
+// When Null is true, Value is ignored.
+type NVarCharParam struct {
+	Value  string
+	Length int
+	Null   bool
+}
+
+// VarBinaryParam specifies the capacity of a varbinary input parameter in bytes.
+// When Null is true, it sends SQL NULL; otherwise, a nil Value represents an empty binary value.
+type VarBinaryParam struct {
+	Value  []byte
+	Length int
+	Null   bool
+}
+
+// NCharParam specifies the capacity of an nchar input parameter in UTF-16 code units.
+// Length must be between 1 and 4000. When Null is true, Value is ignored; MaxLength is unsupported.
+type NCharParam struct {
+	Value  string
+	Length int
+	Null   bool
+}
+
 // NVarCharMax is used to encode a string parameter as NVarChar(max) instead of a sized NVarChar
 type NVarCharMax string
 
@@ -51,6 +86,8 @@ type DateTimeOffset time.Time
 
 func convertInputParameter(val interface{}) (interface{}, error) {
 	switch v := val.(type) {
+	case VarCharParam, NVarCharParam, VarBinaryParam, NCharParam:
+		return val, nil
 	case int, int16, int32, int64, int8:
 		return val, nil
 	case byte:
@@ -174,10 +211,46 @@ func makeMoneyParam(val decimal.Decimal) (res param) {
 	return
 }
 
+func makeExplicitLengthParam(typeID byte, buf []byte, length int, null bool) (res param, err error) {
+	unit := 1
+	if typeID == typeNVarChar || typeID == typeNChar {
+		unit = 2
+	}
+	if typeID == typeNChar && (length < 1 || length > 4000) {
+		return res, errors.New("mssql: nchar parameter length must be between 1 and 4000")
+	}
+	if length != MaxLength && (length < 1 || length > 8000/unit) {
+		return res, fmt.Errorf("mssql: parameter length must be between 1 and %d or MaxLength", 8000/unit)
+	}
+	res.ti.TypeId = typeID
+	if length != MaxLength {
+		res.ti.Size = length * unit
+	}
+	if null {
+		return res, nil
+	}
+	if length != MaxLength && len(buf) > res.ti.Size {
+		return res, errors.New("mssql: parameter value exceeds declared length")
+	}
+	if buf == nil {
+		buf = []byte{}
+	}
+	res.buffer = buf
+	return res, nil
+}
+
 func (s *Stmt) makeParamExtra(val driver.Value) (res param, err error) {
 	loc := getTimezone(s.c)
 
 	switch val := val.(type) {
+	case VarCharParam:
+		return makeExplicitLengthParam(typeBigVarChar, []byte(val.Value), val.Length, val.Null)
+	case NVarCharParam:
+		return makeExplicitLengthParam(typeNVarChar, str2ucs2(val.Value), val.Length, val.Null)
+	case NCharParam:
+		return makeExplicitLengthParam(typeNChar, str2ucs2(val.Value), val.Length, val.Null)
+	case VarBinaryParam:
+		return makeExplicitLengthParam(typeBigVarBin, val.Value, val.Length, val.Null)
 	case VarChar:
 		res.ti.TypeId = typeBigVarChar
 		res.buffer = []byte(val)
@@ -220,6 +293,8 @@ func (s *Stmt) makeParamExtra(val driver.Value) (res param, err error) {
 		res.ti.Size = len(res.buffer)
 	case sql.Out:
 		switch dest := val.Dest.(type) {
+		case VarCharParam, NVarCharParam, VarBinaryParam, NCharParam:
+			return res, errors.New("mssql: explicit length parameters are input-only")
 		case Money[decimal.Decimal]:
 			res = makeMoneyParam(dest.Decimal)
 		case Money[decimal.NullDecimal]:

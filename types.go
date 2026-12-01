@@ -546,10 +546,10 @@ func writeShortLenType(w io.Writer, ti typeInfo, buf []byte, encoding msdsn.Enco
 		err = binary.Write(w, binary.LittleEndian, uint16(0xffff))
 		return
 	}
-	if ti.Size > 0xfffe {
+	if len(buf) > 0xfffe {
 		panic("Invalid size for USHORTLEN_TYPE")
 	}
-	err = binary.Write(w, binary.LittleEndian, uint16(ti.Size))
+	err = binary.Write(w, binary.LittleEndian, uint16(len(buf)))
 	if err != nil {
 		return
 	}
