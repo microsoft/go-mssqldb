@@ -96,6 +96,8 @@ func (b *Bulk) sendBulkCommand(ctx context.Context) (err error) {
 			// https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/ab4a7d62-cd1f-4db1-b67d-ecae58f493e3
 			if bulkCol.ti.TypeId == typeXml {
 				bulkCol.ti.TypeId = typeNVarChar
+				// xml is unbounded: declare and frame it as nvarchar(max).
+				bulkCol.ti.Size = 0xffff
 			}
 
 			if bulkCol.ti.TypeId == typeUdt {
@@ -397,7 +399,11 @@ func (b *Bulk) charCollations(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	stmt, err := b.cn.prepareContext(ctx, "SELECT name, collation_name FROM sys.dm_exec_describe_first_result_set(@p1, NULL, 0) WHERE collation_name IS NOT NULL")
+	// A statement the server cannot describe yields one row with error_type
+	// set and no column, which must fail the lookup rather than be filtered
+	// out: a load without COLLATE would have its encoded bytes read in another
+	// collation.
+	stmt, err := b.cn.prepareContext(ctx, "SELECT name, collation_name, error_type, error_message FROM sys.dm_exec_describe_first_result_set(@p1, NULL, 0) WHERE collation_name IS NOT NULL OR error_type IS NOT NULL")
 	if err != nil {
 		return nil, err
 	}
@@ -407,13 +413,17 @@ func (b *Bulk) charCollations(ctx context.Context) (map[string]string, error) {
 	}
 	defer rows.Close()
 	out := map[string]string{}
-	dest := make([]driver.Value, 2)
+	dest := make([]driver.Value, 4)
 	for {
 		if err := rows.Next(dest); err != nil {
 			if errors.Is(err, io.EOF) {
 				return out, nil
 			}
 			return nil, fmt.Errorf("get column collations failed: %w", err)
+		}
+		if dest[2] != nil {
+			msg, _ := dest[3].(string)
+			return nil, fmt.Errorf("get column collations failed: describing %s: error type %v: %s", b.tablename, dest[2], msg)
 		}
 		name, _ := dest[0].(string)
 		collation, _ := dest[1].(string)
