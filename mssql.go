@@ -286,6 +286,10 @@ func (c *Conn) checkBadConn(ctx context.Context, err error, mayRetry bool) error
 	}
 
 	switch err.(type) {
+	case streamingRPCError:
+		// Streaming sends have already classified the failure and handled
+		// connection state. Replaying a single-use source is unsafe.
+		return err
 	case net.Error:
 		c.connectionGood = false
 	case StreamError:
@@ -488,8 +492,7 @@ func (d *Driver) connect(ctx context.Context, c *Connector, params msdsn.Config)
 }
 
 func (c *Conn) Close() error {
-	c.sess.buf.bufClose()
-	return c.sess.buf.transport.Close()
+	return c.sess.buf.close()
 }
 
 type Stmt struct {
@@ -581,9 +584,9 @@ func (s *Stmt) sendQuery(ctx context.Context, args []namedValue) (err error) {
 	}
 
 	reset := conn.resetSession
-	conn.resetSession = false
 	isProc := isProc(s.query)
 	if len(args) == 0 && !isProc {
+		conn.resetSession = false
 		if err = sendSqlBatch72(conn.sess.buf, s.query, headers, reset); err != nil {
 			conn.sess.LogF(ctx, msdsn.LogErrors, "Failed to send SqlBatch with %v", err)
 			conn.connectionGood = false
@@ -607,6 +610,12 @@ func (s *Stmt) sendQuery(ctx context.Context, args []namedValue) (err error) {
 			params[0] = makeStrParam(s.query)
 			params[1] = makeStrParam(strings.Join(decls, ","))
 		}
+		for i := range params {
+			if params[i].tvp != nil {
+				return conn.sendStreamingRPC(ctx, headers, proc, params)
+			}
+		}
+		conn.resetSession = false
 		if err = sendRpc(conn.sess.buf, headers, proc, 0, params, reset, conn.sess.encoding); err != nil {
 			conn.sess.LogF(ctx, msdsn.LogErrors, "Failed to send Rpc with %v", err)
 			conn.connectionGood = false
@@ -716,6 +725,16 @@ func (s *Stmt) makeRPCParams(args []namedValue, isProc bool) ([]param, []string,
 			output = outputSuffix
 		}
 		tiDecl := params[i+offset].ti
+		if params[i+offset].tvp != nil {
+			if output != "" || val.encrypt != nil {
+				return nil, nil, errors.New("mssql: streaming TVPs require unencrypted input parameters")
+			}
+			quoter := TSQLQuoter{}
+			tiDecl.UdtInfo.TypeName = quoter.ID(tiDecl.UdtInfo.TypeName)
+			if tiDecl.UdtInfo.SchemaName != "" {
+				tiDecl.UdtInfo.SchemaName = quoter.ID(tiDecl.UdtInfo.SchemaName)
+			}
+		}
 		if val.encrypt != nil {
 			// Encrypted parameters have a few requirements:
 			// 1. Copy original typeinfo to a block after the data
