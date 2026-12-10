@@ -538,6 +538,32 @@ db.QueryContext(ctx, `select * from t2 where user_name = @p1;`, mssql.VarChar(na
 // Note: Mismatched data types on table and parameter may cause long running queries
 ```
 
+### Explicit input parameter lengths
+
+Plain strings and byte slices continue to infer their lengths from their values. To keep parameter declarations stable, use explicit-length parameters:
+
+```go
+_, err := db.ExecContext(ctx,
+    "UPDATE users SET name = @name, data = @data WHERE id = @id",
+    sql.Named("name", mssql.NVarCharParam{Value: name, Length: 100}),
+    sql.Named("data", mssql.VarBinaryParam{Value: data, Length: 8000}),
+    sql.Named("id", id),
+)
+if err != nil {
+    return err
+}
+```
+
+- For `VarCharParam` and `VarBinaryParam`, `Length` is measured in bytes and must be between 1 and 8000.
+- For `NVarCharParam`, `Length` is measured in UTF-16 code units and must be between 1 and 4000. Supplementary characters require two code units.
+- For `NCharParam`, `Length` is measured in UTF-16 code units and must be between 1 and 4000. For example, `mssql.NCharParam{Value: "AB", Length: 10}` declares `nchar(10)`. SQL Server applies fixed-width space padding; the driver sends only the actual value bytes. The existing `NChar` type continues to infer its length from its value.
+- `Length: mssql.MaxLength` selects the corresponding `MAX` type for variable-length parameters. `NCharParam` rejects `MaxLength` because SQL Server does not support `nchar(max)`.
+- `Null: true` sends SQL NULL and ignores `Value`, while still validating and preserving the declared length.
+- With `Null: false`, empty strings and nil binary slices are sent as empty values, not NULL.
+- Invalid lengths or values exceeding the declared capacity return an error. Values are neither truncated nor automatically assigned a larger capacity. Like the existing `VarChar` type, varchar parameters send string bytes directly without additional character-set conversion.
+
+These wrappers are input-only and cannot be used as `sql.Out` destinations. They do not add TVP or Always Encrypted support; existing encrypted-type and collation limitations still apply. Keeping declared lengths stable can help execution plan reuse, but does not guarantee that SQL Server will reuse a plan.
+
 ## Using Always Encrypted
 
 The protocol and cryptography details for AE are [detailed elsewhere](https://learn.microsoft.com/sql/relational-databases/security/encryption/always-encrypted-database-engine?view=sql-server-ver16).
