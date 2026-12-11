@@ -339,6 +339,23 @@ func splitAuthorityAndTenant(authorityURL string) (string, string) {
 }
 
 func (p *azureFedAuthConfig) provideActiveDirectoryToken(ctx context.Context, serverSPN, stsURL string) (string, error) {
+	// FEDAUTHINFO comes from the SQL endpoint. Check its audience before any
+	// credential is constructed or asked for a token, regardless of workflow.
+	// Only ASCII URI identifiers may participate in case folding.
+	for _, c := range serverSPN {
+		if c > '\x7f' {
+			return "", errors.New("azuread: unsupported SQL token audience")
+		}
+	}
+	resource := strings.TrimSuffix(serverSPN, scopeDefaultSuffix)
+	switch strings.ToLower(strings.TrimSuffix(resource, "/")) {
+	case "https://database.windows.net",
+		"https://database.usgovcloudapi.net",
+		"https://database.chinacloudapi.cn":
+	default:
+		return "", errors.New("azuread: unsupported SQL token audience")
+	}
+
 	var cred azcore.TokenCredential
 	var err error
 	authority, tenant := splitAuthorityAndTenant(stsURL)
@@ -347,6 +364,8 @@ func (p *azureFedAuthConfig) provideActiveDirectoryToken(ctx context.Context, se
 		tenant = p.tenantID
 	}
 	scope := serverSPN
+	// Preserve the original resource spelling, including a trailing slash,
+	// because removing it can change the audience requested by the credential.
 	if !strings.HasSuffix(serverSPN, scopeDefaultSuffix) {
 		scope = serverSPN + scopeDefaultSuffix
 	}

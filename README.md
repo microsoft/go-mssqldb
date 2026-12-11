@@ -305,6 +305,16 @@ Azure CLI authentication isn't recommended for applications running in Azure. Mo
 
 The credential type is determined by the new `fedauth` connection string parameter.
 
+For automatically acquired tokens, the `azuread` driver accepts only the SQL resources
+`https://database.windows.net`, `https://database.usgovcloudapi.net`, and
+`https://database.chinacloudapi.cn`. A trailing slash and an existing `/.default`
+scope suffix are supported; accepted resource strings retain their existing token-request
+format. Other server-provided audiences, including custom federation resources, are
+rejected before credential use. Authority selection (including `AZURE_AUTHORITY_HOST`),
+tenant handling, and TLS settings are unchanged. Explicit access tokens and
+application-supplied providers passed to `mssql.NewActiveDirectoryTokenConnector`
+are unaffected; those providers remain responsible for their own target validation.
+
 * `fedauth=ActiveDirectoryServicePrincipal` or `fedauth=ActiveDirectoryApplication` - authenticates using an Azure Active Directory application client ID and client secret or certificate. Implemented using [ClientSecretCredential or CertificateCredential](https://github.com/Azure/azure-sdk-for-go/tree/main/sdk/azidentity#authenticating-service-principals)
   * `clientcertpath=<path to certificate file>;password=<certificate password>` or
   * `password=<client secret>`

@@ -5,14 +5,21 @@ package azuread
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/microsoft/go-mssqldb/msdsn"
 )
@@ -317,7 +324,7 @@ func TestProvideActiveDirectoryTokenValidations(t *testing.T) {
 				t.Errorf("Unexpected parse error: %v", err)
 				return
 			}
-			_, err = config.provideActiveDirectoryToken(context.Background(), "", "authority/tenant")
+			_, err = config.provideActiveDirectoryToken(context.Background(), "https://database.windows.net/", "authority/tenant")
 			if err == nil {
 				t.Errorf("Expected error but got nil")
 				return
@@ -334,6 +341,160 @@ func TestProvideActiveDirectoryTokenValidations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProvideActiveDirectoryTokenSQLAudiences(t *testing.T) {
+	tests := []struct {
+		name     string
+		spn      string
+		resource string
+	}{
+		{"public", "https://database.windows.net/", "https://database.windows.net/"},
+		{"government", "https://database.usgovcloudapi.net/", "https://database.usgovcloudapi.net/"},
+		{"china", "https://database.chinacloudapi.cn/", "https://database.chinacloudapi.cn/"},
+		{"without trailing slash", "https://database.windows.net", "https://database.windows.net"},
+		{"existing scope", "https://database.windows.net/.default", "https://database.windows.net"},
+		{"existing scope with trailing slash", "https://database.windows.net//.default", "https://database.windows.net/"},
+		{"government scope", "https://database.usgovcloudapi.net//.default", "https://database.usgovcloudapi.net/"},
+		{"china scope", "https://database.chinacloudapi.cn//.default", "https://database.chinacloudapi.cn/"},
+		{"hostname case", "https://DATABASE.windows.net/", "https://DATABASE.windows.net/"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, workflow := range []string{ActiveDirectoryManagedIdentity, ActiveDirectoryDefault} {
+				t.Run(workflow, func(t *testing.T) {
+					// A local identity endpoint checks the actual requested resource without Entra credentials.
+					requests := mockManagedIdentityEndpoint(t, tt.resource, "test-sql-token")
+					clientID := uuid.NewString()
+					t.Setenv("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential")
+					t.Setenv("AZURE_CLIENT_ID", clientID)
+					config := azureFedAuthConfig{
+						fedAuthWorkflow: workflow,
+						clientID:        clientID,
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					token, err := config.provideActiveDirectoryToken(ctx, tt.spn, "authority/tenant")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if token != "test-sql-token" {
+						t.Fatalf("token = %q, want test-sql-token", token)
+					}
+					if got := requests.Load(); got != 1 {
+						t.Fatalf("identity requests = %d, want 1", got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestProvideActiveDirectoryTokenRejectsNonSQLAudiences(t *testing.T) {
+	for _, spn := range []string{
+		"https://management.azure.com/",
+		"https://graph.microsoft.com/",
+		"https://vault.azure.net/",
+		"https://management.usgovcloudapi.net/",
+		"https://management.chinacloudapi.cn/",
+		"https://custom.example/",
+		"",
+		"not-a-url",
+		"http://database.windows.net/",
+		"https://database.windows.net.attacker.example/",
+		"https://database.windows.net@attacker.example/",
+		"https://attacker.example/database.windows.net/",
+		"https://database.windows.net:443/",
+		"https://database.windows.net/other",
+		"https://database.windows.net/?resource=https://graph.microsoft.com/",
+		"https://database.windows.net/#fragment",
+		"https://database.windows.net/.default/.default",
+		"https://database.w\u0130ndows.net/",
+		" https://database.windows.net/",
+		"https://database.windows.net/\n",
+	} {
+		t.Run(spn, func(t *testing.T) {
+			requests := mockManagedIdentityEndpoint(t, "", "test-non-sql-token")
+			config := azureFedAuthConfig{
+				fedAuthWorkflow: ActiveDirectoryManagedIdentity,
+				clientID:        uuid.NewString(),
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			token, err := config.provideActiveDirectoryToken(ctx, spn, "authority/tenant")
+			if err == nil || err.Error() != "azuread: unsupported SQL token audience" {
+				t.Errorf("error = %v, want unsupported SQL token audience", err)
+			}
+			if token != "" {
+				t.Error("unexpected token returned for a non-SQL audience")
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("identity requests = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestProvideActiveDirectoryTokenChecksAudienceBeforeWorkflow(t *testing.T) {
+	for _, workflow := range []string{
+		ActiveDirectoryDefault,
+		ActiveDirectoryIntegrated,
+		ActiveDirectoryServicePrincipal,
+		ActiveDirectoryApplication,
+		ActiveDirectoryPassword,
+		ActiveDirectoryMSI,
+		ActiveDirectoryManagedIdentity,
+		ActiveDirectoryInteractive,
+		ActiveDirectoryDeviceCode,
+		ActiveDirectoryAzCli,
+		ActiveDirectoryAzureDeveloperCli,
+		ActiveDirectoryAzurePipelines,
+		ActiveDirectoryEnvironment,
+		ActiveDirectoryWorkloadIdentity,
+		ActiveDirectoryClientAssertion,
+		ActiveDirectoryOnBehalfOf,
+	} {
+		t.Run(workflow, func(t *testing.T) {
+			config := azureFedAuthConfig{fedAuthWorkflow: workflow}
+			// Invalid authority input must never reach parsing or credential construction.
+			token, err := config.provideActiveDirectoryToken(context.Background(), "https://graph.microsoft.com/", "")
+			if err == nil || err.Error() != "azuread: unsupported SQL token audience" {
+				t.Fatalf("error = %v, want unsupported SQL token audience", err)
+			}
+			if token != "" {
+				t.Fatal("unexpected token returned for a non-SQL audience")
+			}
+		})
+	}
+}
+
+func mockManagedIdentityEndpoint(t *testing.T, resource, token string) *atomic.Int32 {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if resource != "" && r.URL.Query().Get("resource") != resource {
+			t.Errorf("resource = %q, want %q", r.URL.Query().Get("resource"), resource)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		err := json.NewEncoder(w).Encode(map[string]string{
+			"access_token": token,
+			"expires_on":   fmt.Sprint(time.Now().Add(time.Hour).Unix()),
+			"token_type":   "Bearer",
+			"resource":     r.URL.Query().Get("resource"),
+		})
+		if err != nil {
+			t.Errorf("encode identity response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("IDENTITY_ENDPOINT", server.URL)
+	t.Setenv("IDENTITY_HEADER", "test-identity-header")
+	t.Setenv("IDENTITY_SERVER_THUMBPRINT", "")
+	t.Setenv("IMDS_ENDPOINT", "")
+	t.Setenv("MSI_ENDPOINT", "")
+	t.Setenv("MSI_SECRET", "")
+	return &requests
 }
 
 func TestValidateParametersErrors(t *testing.T) {
