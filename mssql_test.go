@@ -54,6 +54,12 @@ func TestIsProc(t *testing.T) {
 		{"COMMIT", false},
 		{"ROLLBACK", false},
 		{"REVERT", false},
+		{"SETUSER", false},
+		{"setuser", false},
+		{"RETURN", false},
+		{"return", false},
+		{"[Return]", true},
+		{"dbo.Return", true},
 	}
 
 	for _, item := range list {
