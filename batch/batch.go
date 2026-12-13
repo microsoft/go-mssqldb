@@ -85,7 +85,8 @@ func (l *lexer) AddCurrent(count int64) bool {
 		nextSkipIndex := 0
 		nextSkip := l.Skip[nextSkipIndex]
 		for i, r := range text {
-			if i == nextSkip {
+			// Skip holds offsets into l.Sql; i counts from the batch start.
+			if l.Start+i == nextSkip {
 				nextSkipIndex++
 				if nextSkipIndex < len(l.Skip) {
 					nextSkip = l.Skip[nextSkipIndex]
