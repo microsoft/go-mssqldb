@@ -102,6 +102,8 @@ from test_table
 		testItem{Sql: "select 'hi\\\r-hello';", Expect: []string{"select 'hi-hello';"}},
 		testItem{Sql: "select 'hi\\\n\nhello';", Expect: []string{"select 'hi\nhello';"}},
 		testItem{Sql: "select\ngone_ts\nfrom t;", Expect: []string{"select\ngone_ts\nfrom t;"}},
+		testItem{Sql: "select 1\nGO\nupdate t set v = 'ab\\\ncd' where id = 7", Expect: []string{"select 1\n", "\nupdate t set v = 'abcd' where id = 7"}},
+		testItem{Sql: "select 1\r\nGO 2\r\nselect 'a\\\r\nb', 'c\\\r\nd' from t\r\nGO\r\nselect 'e\\\nf'", Expect: []string{"select 1\r\n", "select 1\r\n", "\r\nselect 'ab', 'cd' from t\r\n", "\r\nselect 'ef'"}},
 	}
 
 	index := -1
