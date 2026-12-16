@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -702,6 +703,9 @@ func (p Config) URL() *url.URL {
 	if p.Port > 0 {
 		// Use net.JoinHostPort to properly handle IPv6 addresses (e.g., [::1]:1433)
 		host = net.JoinHostPort(host, strconv.Itoa(int(p.Port)))
+	} else if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() != "" {
+		// Without brackets the escaped zone of an IPv6 literal cannot be parsed back.
+		host = "[" + host + "]"
 	}
 	q.Add(DisableRetry, fmt.Sprintf("%t", p.DisableRetry))
 	protocolParam, ok := p.Parameters[Protocol]
@@ -910,6 +914,11 @@ func splitConnectionStringURL(dsn string) (map[string]string, error) {
 	host, port, err := net.SplitHostPort(u.Host)
 	if err != nil {
 		host = u.Host
+		// SplitHostPort removes the brackets around an IPv6 literal, but it
+		// fails when there is no port, so remove them here.
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
 	}
 
 	if len(u.Path) > 0 {
