@@ -1225,11 +1225,22 @@ func startReading(sess *tdsSession, ctx context.Context, outs outputs) *tokenPro
 }
 
 func (t *tokenProcessor) iterateResponse() error {
+	if err := t.consumeResponse(false); err != nil {
+		return err
+	}
+	return t.firstError
+}
+
+// consumeResponse returns reader errors separately from SQL errors in DONE tokens.
+func (t *tokenProcessor) consumeResponse(stopOnCancel bool) error {
 	for {
+		if stopOnCancel && t.ctx.Err() == context.Canceled {
+			return context.Canceled
+		}
 		tok, err := t.nextToken()
 		if err == nil {
 			if tok == nil {
-				return t.firstError
+				return nil
 			} else {
 				switch token := tok.(type) {
 				case []columnStruct:

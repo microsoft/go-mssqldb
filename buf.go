@@ -34,6 +34,8 @@ var bufpool = sync.Pool{
 // reads, not writes.
 type tdsBuffer struct {
 	transport io.ReadWriteCloser
+	// rawTransport lets us interrupt a read without a TLS close-notify write.
+	rawTransport io.Closer
 
 	packetSize int
 
@@ -65,12 +67,13 @@ func newTdsBuffer(bufsize uint16, transport io.ReadWriteCloser) *tdsBuffer {
 	buf := bufpool.Get().(*[]byte)
 
 	return &tdsBuffer{
-		packetSize: int(bufsize),
-		wbuf:       (*buf)[:1<<15],
-		rbuf:       (*buf)[1<<15:],
-		bufClose:   func() { bufpool.Put(buf) },
-		rpos:       8,
-		transport:  transport,
+		packetSize:   int(bufsize),
+		wbuf:         (*buf)[:1<<15],
+		rbuf:         (*buf)[1<<15:],
+		bufClose:     func() { bufpool.Put(buf) },
+		rpos:         8,
+		transport:    transport,
+		rawTransport: transport,
 	}
 }
 
