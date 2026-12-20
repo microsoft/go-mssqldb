@@ -20,10 +20,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.27 and 1.26 are the supported Go releases; 1.25 is the floor declared
-        # by the go directive. Crossed with every SQL image because crypto/tls
+        # 1.27 and 1.26 are the supported Go releases; 1.26 is also the floor
+        # declared by the go directive. Crossed with every SQL image because crypto/tls
         # changes between Go releases and TLS negotiation differs by server version.
-        go: ['1.25.x', '1.26.x', '1.27.x']
+        go: ['1.26.x', '1.27.x']
         sqlImage: ['2017-latest','2019-latest','2022-latest','2025-latest']
     steps:
       # actions/checkout v6

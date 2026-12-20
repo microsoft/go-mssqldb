@@ -15,24 +15,24 @@ environment:
   SQLUSER: sa
   SQLPASSWORD: Password12!
   DATABASE: test
-  GOVERSION: 125
+  GOVERSION: 126
   SQLINSTANCE: SQL2025
   COLUMNENCRYPTION:
 
   TAGS:
   matrix:
     # Default protocol negotiation, 64bit, SQL auth
-    - GOVERSION: 125
+    - GOVERSION: 126
     # Always Encrypted
-    - GOVERSION: 125
+    - GOVERSION: 126
       COLUMNENCRYPTION: 1
     # 32bit and named pipes protocol
-    - GOVERSION: 125-x86
+    - GOVERSION: 126-x86
       GOARCH: 386
       PROTOCOL: np
       TAGS: -tags np
     # SSPI and lpc protocol
-    - GOVERSION: 125
+    - GOVERSION: 126
       PROTOCOL: lpc
       TAGS: -tags sm
       SQLUSER:

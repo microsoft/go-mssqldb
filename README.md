@@ -11,7 +11,7 @@ A pure Go database/sql driver for Microsoft SQL Server and Azure SQL Database. T
 
 ## Install
 
-Requires Go 1.25 or above.
+Requires Go 1.26 or above.
 
 Install with `go get github.com/microsoft/go-mssqldb@latest`.
 
@@ -680,7 +680,7 @@ The easiest way to develop and test the driver is using the included [Dev Contai
 - **GitHub Codespaces**: Click the "Code" button on GitHub and select "Create codespace"
 
 The dev container includes:
-- Go 1.25 with all development tools
+- Go 1.26 with all development tools
 - SQL Server 2025 ready for integration tests
 - [go-sqlcmd](https://github.com/microsoft/go-sqlcmd) (uses this driver!)
 - Pre-configured environment variables for tests
@@ -693,7 +693,7 @@ go test ./...
 ## Manual Setup
 
 If you prefer to set up your environment manually, see [CONTRIBUTING.md](./CONTRIBUTING.md) for requirements. You'll need:
-- Go 1.25 or higher
+- Go 1.26 or higher
 - Access to a SQL Server instance (2017 or later recommended)
 
 # Contributing
