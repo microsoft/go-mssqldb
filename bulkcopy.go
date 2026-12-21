@@ -246,7 +246,7 @@ func (b *Bulk) Done() (rowcount int64, err error) {
 	binary.Write(buf, binary.LittleEndian, uint16(doneFinal))
 	binary.Write(buf, binary.LittleEndian, uint16(0)) //     curcmd
 
-	if b.cn.sess.loginAck.TDSVersion >= verTDS72 {
+	if tdsVersionAtLeast(b.cn.sess.loginAck.TDSVersion, verTDS72) {
 		binary.Write(buf, binary.LittleEndian, uint64(0)) //rowcount 0
 	} else {
 		binary.Write(buf, binary.LittleEndian, uint32(0)) //rowcount 0
@@ -274,7 +274,7 @@ func (b *Bulk) createColMetadata() []byte {
 	}
 	for i, col := range b.bulkColumns {
 
-		if b.cn.sess.loginAck.TDSVersion >= verTDS72 {
+		if tdsVersionAtLeast(b.cn.sess.loginAck.TDSVersion, verTDS72) {
 			binary.Write(buf, binary.LittleEndian, uint32(col.UserType)) //  usertype, always 0?
 		} else {
 			binary.Write(buf, binary.LittleEndian, uint16(col.UserType))

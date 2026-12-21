@@ -132,6 +132,19 @@ const (
 	verTDS80     = 0x08000000
 )
 
+// tdsVersionAtLeast reports whether version represents a TDS protocol version
+// at least as new as minimum. TDS 8.0 encodes the version as 0x08000000, which
+// sorts numerically below TDS 7.x (0x7M...).
+func tdsVersionAtLeast(version, minimum uint32) bool {
+	if version == verTDS80 {
+		return true
+	}
+	if minimum == verTDS80 {
+		return false
+	}
+	return version >= minimum
+}
+
 // packet types
 // https://msdn.microsoft.com/en-us/library/dd304214.aspx
 const (
