@@ -811,3 +811,23 @@ func TestBulkcopyFailure(t *testing.T) {
 	_, err = stmt.ExecContext(ctx)
 	assert.NoError(t, err)
 }
+
+func TestBulkDoneWriteFailure(t *testing.T) {
+	for _, remaining := range []int{0, 1, 3, 5, 13} {
+		t.Run(fmt.Sprintf("bytes_remaining_%d", remaining), func(t *testing.T) {
+			buf := newTdsBuffer(512, failBuffer{})
+			buf.BeginPacket(packBulkLoadBCP, false)
+			_, err := buf.Write(make([]byte, 512-headerSize-remaining))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cn := &Conn{sess: &tdsSession{buf: buf}, connectionGood: true}
+			bulk := &Bulk{ctx: context.Background(), cn: cn, headerSent: true}
+
+			count, err := bulk.Done()
+			assert.EqualError(t, err, "write failed")
+			assert.Zero(t, count)
+			assert.False(t, cn.IsValid())
+		})
+	}
+}
