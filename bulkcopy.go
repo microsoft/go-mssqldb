@@ -451,15 +451,15 @@ func (b *Bulk) makeParam(val DataValue, col columnStruct) (res param, err error)
 		case string:
 			res.buffer = str2ucs2(val)
 		case int64:
-			res.buffer = []byte(strconv.FormatInt(val, 10))
+			res.buffer = str2ucs2(strconv.FormatInt(val, 10))
 		case int:
-			res.buffer = []byte(strconv.FormatInt(int64(val), 10))
+			res.buffer = str2ucs2(strconv.FormatInt(int64(val), 10))
 		case int8:
-			res.buffer = []byte(strconv.FormatInt(int64(val), 10))
+			res.buffer = str2ucs2(strconv.FormatInt(int64(val), 10))
 		case int32:
-			res.buffer = []byte(strconv.FormatInt(int64(val), 10))
+			res.buffer = str2ucs2(strconv.FormatInt(int64(val), 10))
 		case int16:
-			res.buffer = []byte(strconv.FormatInt(int64(val), 10))
+			res.buffer = str2ucs2(strconv.FormatInt(int64(val), 10))
 		case []byte:
 			res.buffer = val
 		default:
