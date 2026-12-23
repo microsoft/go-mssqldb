@@ -281,12 +281,12 @@ func decodeDateTim4(buf []byte, loc *time.Location) time.Time {
 		0, int(mins), 0, 0, loc)
 }
 
-func encodeDateTim4(val time.Time, loc *time.Location) (buf []byte) {
+func encodeDateTim4(val time.Time) (buf []byte) {
 	buf = make([]byte, 4)
 
-	ref := time.Date(1900, 1, 1, 0, 0, 0, 0, loc)
-	dur := val.Sub(ref)
-	days := dur / (24 * time.Hour)
+	// SMALLDATETIME has no time zone. Use the same local calendar as the
+	// minutes below, even when the UTC offset changes between dates.
+	days := gregorianDays(val.Year(), val.YearDay()) - gregorianDays(1900, 1)
 	mins := val.Hour()*60 + val.Minute()
 	if days < 0 {
 		days = 0

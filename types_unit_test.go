@@ -116,7 +116,7 @@ func TestEncodeDateTim4(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := encodeDateTim4(tt.input, time.UTC)
+			result := encodeDateTim4(tt.input)
 
 			days := binary.LittleEndian.Uint16(result[0:2])
 			mins := binary.LittleEndian.Uint16(result[2:4])
@@ -129,6 +129,9 @@ func TestEncodeDateTim4(t *testing.T) {
 
 func TestEncodeDateTim4_Roundtrip(t *testing.T) {
 	testTimes := []time.Time{
+		time.Date(2024, 2, 29, 0, 15, 0, 0, time.FixedZone("east", 5*3600+1800)),
+		time.Date(2023, 12, 31, 23, 45, 0, 0, time.FixedZone("west", -8*3600)),
+		time.Date(2079, 6, 6, 23, 59, 0, 0, time.UTC),
 		time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC),
 		time.Date(1900, 6, 15, 12, 30, 0, 0, time.UTC),
 		time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
@@ -138,7 +141,7 @@ func TestEncodeDateTim4_Roundtrip(t *testing.T) {
 
 	for _, tt := range testTimes {
 		t.Run(tt.Format("2006-01-02 15:04"), func(t *testing.T) {
-			encoded := encodeDateTim4(tt, time.UTC)
+			encoded := encodeDateTim4(tt)
 			decoded := decodeDateTim4(encoded, time.UTC)
 
 			// SmallDateTime only stores minutes, so we compare date and hour:minute

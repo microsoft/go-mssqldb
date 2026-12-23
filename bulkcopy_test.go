@@ -153,7 +153,7 @@ func testBulkcopy(t *testing.T, guidConversion bool) {
 		{"test_bit", true, nil},
 		{"test_bitn", nil, nil},
 		{"test_smalldatetime", time.Date(2010, 11, 12, 13, 14, 0, 0, time.UTC), nil},
-		{"test_smalldatetimen", time.Date(2010, 11, 12, 13, 14, 0, 0, time.UTC), nil},
+		{"test_smalldatetimen", time.Date(2024, 2, 29, 0, 15, 0, 0, time.FixedZone("east", 5*3600+1800)), time.Date(2024, 2, 29, 0, 15, 0, 0, time.UTC)},
 		{"test_datetime", time.Date(2010, 11, 12, 13, 14, 15, 120000000, time.UTC), nil},
 		{"test_datetimen", time.Date(2010, 11, 12, 13, 14, 15, 120000000, time.UTC), nil},
 		{"test_datetimen_1", time.Date(4010, 11, 12, 13, 14, 15, 120000000, time.UTC), nil},
