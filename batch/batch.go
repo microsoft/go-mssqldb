@@ -85,7 +85,8 @@ func (l *lexer) AddCurrent(count int64) bool {
 		nextSkipIndex := 0
 		nextSkip := l.Skip[nextSkipIndex]
 		for i, r := range text {
-			if i == nextSkip {
+			// Skip holds positions in l.Sql, i is a position in text.
+			if l.Start+i == nextSkip {
 				nextSkipIndex++
 				if nextSkipIndex < len(l.Skip) {
 					nextSkip = l.Skip[nextSkipIndex]

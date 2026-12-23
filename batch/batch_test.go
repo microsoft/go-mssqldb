@@ -102,6 +102,9 @@ from test_table
 		testItem{Sql: "select 'hi\\\r-hello';", Expect: []string{"select 'hi-hello';"}},
 		testItem{Sql: "select 'hi\\\n\nhello';", Expect: []string{"select 'hi\nhello';"}},
 		testItem{Sql: "select\ngone_ts\nfrom t;", Expect: []string{"select\ngone_ts\nfrom t;"}},
+		testItem{Sql: "select 1;\ngo\nselect 'hi\\\n-hello';", Expect: []string{"select 1;\n", "\nselect 'hi-hello';"}},
+		testItem{Sql: "select 1;\ngo\nselect 'hi\\\r\n-hello';", Expect: []string{"select 1;\n", "\nselect 'hi-hello';"}},
+		testItem{Sql: "select 'a\\\nb';\ngo\nselect 'c\\\nd', 'e\\\nf';\ngo\nselect 'g\\\nh';", Expect: []string{"select 'ab';\n", "\nselect 'cd', 'ef';\n", "\nselect 'gh';"}},
 	}
 
 	index := -1
