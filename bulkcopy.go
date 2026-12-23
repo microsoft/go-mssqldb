@@ -240,19 +240,12 @@ func (b *Bulk) Done() (rowcount int64, err error) {
 		//no rows had been sent
 		return 0, nil
 	}
-	var buf = b.cn.sess.buf
-	buf.WriteByte(byte(tokenDone))
-
-	binary.Write(buf, binary.LittleEndian, uint16(doneFinal))
-	binary.Write(buf, binary.LittleEndian, uint16(0)) //     curcmd
-
-	if b.cn.sess.loginAck.TDSVersion >= verTDS72 {
-		binary.Write(buf, binary.LittleEndian, uint64(0)) //rowcount 0
-	} else {
-		binary.Write(buf, binary.LittleEndian, uint32(0)) //rowcount 0
+	if err := b.writeDone(); err != nil {
+		// Some rows may already have reached the server. Discard the connection
+		// without asking database/sql to retry the batch.
+		b.cn.connectionGood = false
+		return 0, err
 	}
-
-	buf.FinishPacket()
 
 	reader := startReading(b.cn.sess, b.ctx, outputs{})
 	err = reader.iterateResponse()
@@ -261,6 +254,27 @@ func (b *Bulk) Done() (rowcount int64, err error) {
 	}
 
 	return reader.rowCount, nil
+}
+
+func (b *Bulk) writeDone() error {
+	buf := b.cn.sess.buf
+	if err := buf.WriteByte(byte(tokenDone)); err != nil {
+		return err
+	}
+	if err := binary.Write(buf, binary.LittleEndian, uint16(doneFinal)); err != nil {
+		return err
+	}
+	if err := binary.Write(buf, binary.LittleEndian, uint16(0)); err != nil { // curcmd
+		return err
+	}
+	var rowCount interface{} = uint32(0)
+	if b.cn.sess.loginAck.TDSVersion >= verTDS72 {
+		rowCount = uint64(0)
+	}
+	if err := binary.Write(buf, binary.LittleEndian, rowCount); err != nil {
+		return err
+	}
+	return buf.FinishPacket()
 }
 
 func (b *Bulk) createColMetadata() []byte {
