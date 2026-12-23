@@ -246,6 +246,7 @@ type Conn struct {
 
 	processQueryText bool
 	connectionGood   bool
+	transportAborted bool
 
 	// True between Begin() and Commit()/Rollback(); detects server-side rollback.
 	inTransaction bool
@@ -323,12 +324,64 @@ func (c *Conn) simpleProcessResp(ctx context.Context, isRollback bool) error {
 	reader.noAttn = isRollback
 	c.clearOuts()
 
-	var resultError error
-	err := reader.iterateResponse()
-	if err != nil {
-		return c.checkBadConn(ctx, err, false)
+	if !isRollback {
+		return c.checkBadConn(ctx, reader.iterateResponse(), false)
 	}
-	return resultError
+
+	readErr := reader.consumeResponse(true)
+	if ctx.Err() == context.Canceled {
+		return c.finishCanceledRollback(reader, readErr)
+	}
+	if readErr != nil {
+		return c.checkBadConn(ctx, readErr, false)
+	}
+	return c.checkBadConn(ctx, reader.firstError, false)
+}
+
+func (c *Conn) finishCanceledRollback(reader *tokenProcessor, readErr error) error {
+	// The rollback is already on the wire. Keep reading independently of
+	// the transaction context, but close the socket if the server stalls.
+	reader.ctx = context.WithoutCancel(reader.ctx)
+	abortDone := make(chan struct{})
+	var abortErr error
+	timer := time.AfterFunc(cancelDrainTimeout, func() {
+		defer close(abortDone)
+		c.connectionGood = false
+		c.transportAborted = true
+		abortErr = c.sess.buf.rawTransport.Close()
+	})
+
+	cleanupErr := reader.consumeResponse(false)
+	// A reader error may stop token processing before the reader is done.
+	// Drain its remaining sends and join before Conn.Close can pool the buffer.
+	for range reader.tokChan {
+	}
+	<-c.sess.readDone
+	if !timer.Stop() {
+		<-abortDone
+		if abortErr != nil {
+			return fmt.Errorf("mssql: canceled rollback cleanup: %w (closing transport: %v)", context.DeadlineExceeded, abortErr)
+		}
+		return fmt.Errorf("mssql: canceled rollback cleanup: %w", context.DeadlineExceeded)
+	}
+	if cleanupErr != nil {
+		c.connectionGood = false
+		return cleanupErr
+	}
+	if readErr != nil && readErr != context.Canceled {
+		c.connectionGood = false
+		return readErr
+	}
+	if c.sess.tranid != 0 {
+		c.connectionGood = false
+		if reader.firstError == nil {
+			return errors.New("mssql: canceled rollback did not end the transaction")
+		}
+	}
+	if reader.firstError != nil {
+		return reader.firstError
+	}
+	return readErr
 }
 
 func (c *Conn) Commit() error {
@@ -489,6 +542,9 @@ func (d *Driver) connect(ctx context.Context, c *Connector, params msdsn.Config)
 
 func (c *Conn) Close() error {
 	c.sess.buf.bufClose()
+	if c.transportAborted {
+		return nil
+	}
 	return c.sess.buf.transport.Close()
 }
 
