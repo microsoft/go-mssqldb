@@ -912,9 +912,8 @@ func (rc *Rows) Close() error {
 		} else {
 			if err == rc.reader.ctx.Err() {
 				return closeErr
-			} else {
-				return err
 			}
+			return rc.stmt.c.checkBadConn(rc.reader.ctx, err, false)
 		}
 	}
 }
@@ -1380,9 +1379,8 @@ func (rc *Rowsq) Close() error {
 		} else {
 			if err == rc.reader.ctx.Err() {
 				return nil
-			} else {
-				return err
 			}
+			return rc.stmt.c.checkBadConn(rc.reader.ctx, err, false)
 		}
 	}
 }
