@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/go-krb5/krb5/config"
+	"github.com/go-krb5/krb5/crypto"
 	"github.com/go-krb5/krb5/iana/etypeID"
+	"github.com/go-krb5/krb5/iana/keyusage"
 	"github.com/go-krb5/krb5/iana/nametype"
 	"github.com/go-krb5/krb5/messages"
 	"github.com/go-krb5/krb5/types"
@@ -129,20 +131,15 @@ func TestReadKrb5ConfigHappyPath(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			// t.Setenv restores a variable that was unset as unset; KRB5CCNAME set to "" is not the same.
 			if len(test.cachePath) > 0 {
-				cp := os.Getenv("KRB5CCNAME")
-				os.Setenv("KRB5CCNAME", test.cachePath)
-				defer os.Setenv("KRB5CCNAME", cp)
+				t.Setenv("KRB5CCNAME", test.cachePath)
 			}
 			if len(test.confPath) > 0 {
-				cp := os.Getenv("KRB5_CONFIG")
-				os.Setenv("KRB5_CONFIG", test.confPath)
-				defer os.Setenv("KRB5_CONFIG", cp)
+				t.Setenv("KRB5_CONFIG", test.confPath)
 			}
 			if len(test.tabPath) > 0 {
-				cp := os.Getenv("KRB5_KTNAME")
-				os.Setenv("KRB5_KTNAME", test.tabPath)
-				defer os.Setenv("KRB5_KTNAME", cp)
+				t.Setenv("KRB5_KTNAME", test.tabPath)
 			}
 
 			actual, err := readKrb5Config(test.cfg)
@@ -236,6 +233,30 @@ func TestReadKrb5ConfigGetsDefaultsFromConfFile(t *testing.T) {
 	assert.Equal(t, "myrealm", login.Realm, "Unexpected realm")
 	assert.Equal(t, "mykeytabexists", login.KeytabFile, "Unexpected keytab file")
 
+}
+
+func TestReadKrb5ConfigGetsDefaultCredCacheFromConfFile(t *testing.T) {
+	loadDefaultConfigFromFile = func(krb5Login *krb5Login) (*config.Config, error) {
+		return config.NewFromString("[libdefaults]\n default_ccache_name = KCM:\n")
+	}
+	defer func() {
+		loadDefaultConfigFromFile = newKrb5ConfigFromFile
+	}()
+	t.Setenv("KRB5CCNAME", "")
+	os.Unsetenv("KRB5CCNAME")
+
+	cfg := msdsn.Config{
+		ServerSPN:  "serverspn",
+		Parameters: map[string]string{},
+	}
+	login, err := readKrb5Config(cfg)
+	assert.NoError(t, err, "Unexpected error from readKrb5Config")
+	assert.Equal(t, "KCM:", login.CredCacheFile, "Expected the default_ccache_name of the config")
+
+	t.Setenv("KRB5CCNAME", "FILE:/tmp/mycache")
+	login, err = readKrb5Config(cfg)
+	assert.NoError(t, err, "Unexpected error from readKrb5Config")
+	assert.Equal(t, "FILE:/tmp/mycache", login.CredCacheFile, "Expected KRB5CCNAME before the config")
 }
 func TestValidateKrb5LoginParams(t *testing.T) {
 
@@ -393,6 +414,31 @@ func TestValidateKrb5LoginParams(t *testing.T) {
 			expectedError:       ErrCredCacheFileDoesNotExist,
 		},
 		{
+			name: "credential cache, FILE: CredCacheFile not found",
+			input: &krb5Login{
+				CredCacheFile:  "FILE:/tmp/missing",
+				Krb5ConfigFile: "exists",
+			},
+			expectedLoginMethod: none,
+			expectedError:       ErrCredCacheFileDoesNotExist,
+		},
+		{
+			name: "credential cache, FILE: CredCacheFile exists",
+			input: &krb5Login{
+				CredCacheFile:  "FILE:/tmp/exists",
+				Krb5ConfigFile: "exists",
+			},
+			expectedLoginMethod: cachedCredentialsFile,
+		},
+		{
+			name: "credential cache, CredCacheFile is not a file",
+			input: &krb5Login{
+				CredCacheFile:  "KCM:",
+				Krb5ConfigFile: "exists",
+			},
+			expectedLoginMethod: cachedCredentialsFile,
+		},
+		{
 			name:                "no login method match",
 			input:               &krb5Login{},
 			expectedLoginMethod: none,
@@ -448,7 +494,7 @@ func TestGetAuth(t *testing.T) {
 		Parameters: map[string]string{
 			"krb5-configfile":         "exists",
 			"krb5-keytabfile":         "exists",
-			"krb5-keytabcachefile":    "exists",
+			"krb5-credcachefile":      "exists",
 			"krb5-realm":              "krb5-realm",
 			"krb5-dnslookupkdc":       "false",
 			"krb5-udppreferencelimit": "1234",
@@ -565,7 +611,10 @@ func TestTGSReqUsesClientRealmAcrossReferrals(t *testing.T) {
 
 	var apReq messages.APReq
 	require.NoError(t, apReq.Unmarshal(tgsReq.PAData[0].PADataValue), "PA-DATA should unmarshal as an AP-REQ")
-	require.NoError(t, apReq.DecryptAuthenticator(sessionKey), "authenticator should decrypt with the session key")
+	// The authenticator of a TGS-REQ is encrypted with key usage 7 (RFC 4120 7.5.1), not the 11 of an AP-REQ.
+	b, err := crypto.DecryptEncPart(apReq.EncryptedAuthenticator, sessionKey, keyusage.TGS_REQ_PA_TGS_REQ_AP_REQ_AUTHENTICATOR)
+	require.NoError(t, err, "authenticator should decrypt with the session key")
+	require.NoError(t, apReq.Authenticator.Unmarshal(b), "authenticator should unmarshal")
 
 	assert.Equal(t, clientHomeRealm, apReq.Authenticator.CRealm,
 		"TGS-REQ authenticator must use the client's own realm, not the referral ticket's realm, "+

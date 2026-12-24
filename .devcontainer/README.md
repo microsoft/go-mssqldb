@@ -9,7 +9,7 @@ This folder contains the configuration for a VS Code Dev Container / GitHub Code
 
 ## What's Included
 
-- **Go 1.25** development environment with all necessary tools
+- **Go 1.26** development environment with all necessary tools
 - **SQL Server 2025** (Developer Edition) running in a sidecar container with AI/vector capabilities
 - **Pre-configured VS Code extensions**:
   - Go (official extension)
