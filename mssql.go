@@ -1209,7 +1209,7 @@ func (s *Stmt) makeParam(val driver.Value) (res param, err error) {
 		res.buffer = []byte{}
 
 	case time.Time:
-		if s.c.sess.loginAck.TDSVersion >= verTDS73 {
+		if tdsVersionAtLeast(s.c.sess.loginAck.TDSVersion, verTDS73) {
 			res.ti.TypeId = typeDateTimeOffsetN
 			res.ti.Scale = 7
 			res.buffer = encodeDateTimeOffset(val, int(res.ti.Scale))
@@ -1222,7 +1222,7 @@ func (s *Stmt) makeParam(val driver.Value) (res param, err error) {
 	case sql.NullTime: // only null values reach here
 		res.buffer = []byte{}
 		res.ti.Size = 8
-		if s.c.sess.loginAck.TDSVersion >= verTDS73 {
+		if tdsVersionAtLeast(s.c.sess.loginAck.TDSVersion, verTDS73) {
 			res.ti.TypeId = typeDateTimeOffsetN
 			res.ti.Scale = 7
 		} else {
