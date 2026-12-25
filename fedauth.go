@@ -65,6 +65,13 @@ func NewSecurityTokenConnector(config msdsn.Config, tokenProvider func(ctx conte
 // service specified and obtain the appropriate token, or return an error
 // to indicate why a token is not available.
 //
+// serverSPN and stsURL are supplied by SQL Server in FEDAUTHINFO according to
+// its authentication configuration. serverSPN is the token resource identifier,
+// not a Kerberos server SPN. The connector passes both values to tokenProvider
+// without a fixed authority or resource allowlist. Implementations may reject
+// values that do not match trusted application configuration before acquiring
+// a token. The acquired token is sent to the SQL endpoint.
+//
 // The returned connector may be used with sql.OpenDB.
 func NewActiveDirectoryTokenConnector(config msdsn.Config, adalWorkflow byte, tokenProvider func(ctx context.Context, serverSPN, stsURL string) (string, error)) (*Connector, error) {
 	if tokenProvider == nil {

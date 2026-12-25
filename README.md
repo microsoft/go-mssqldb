@@ -305,6 +305,45 @@ Azure CLI authentication isn't recommended for applications running in Azure. Mo
 
 The credential type is determined by the new `fedauth` connection string parameter.
 
+#### Server-supplied federated authentication parameters
+
+During federated authentication, SQL Server sends a token service URL (`STSURL`) and
+a target resource identifier (`SPN`) in the `FEDAUTHINFO` message. These values reflect
+the server's authentication configuration. The driver does not impose a fixed
+authority-host or resource allowlist, preserving support for different clouds and
+customer-configured authentication systems. Protocol checks and the selected
+authentication provider's requirements still apply.
+
+The FEDAUTH `SPN` identifies the resource for which a token is requested. It is not
+the Kerberos server SPN or an application's service-principal client ID. For built-in
+`azuread` token acquisition, the driver appends `/.default` unless the resource already
+has that suffix; it otherwise preserves the supplied resource string.
+
+Authority handling depends on the authentication workflow. `ActiveDirectoryInteractive`
+uses the authority extracted from `STSURL`. Several other credential workflows use
+the tenant extracted from `STSURL`, subject to configured tenant overrides, but select
+their authority through Azure Identity configuration, including `AZURE_AUTHORITY_HOST`
+where applicable. Managed identity uses its identity endpoint, and CLI credentials
+delegate token acquisition to the corresponding CLI. There is no single STSURL-host
+policy shared by all workflows.
+
+Applications supplying a callback through `mssql.NewActiveDirectoryTokenConnector`
+receive the server-provided `serverSPN` and `stsURL` directly. The callback can apply
+application-specific authority and expected-resource checks before acquiring a token,
+returning an error when the parameters are not acceptable.
+
+Connecting with automatic token acquisition trusts the SQL endpoint's resource
+selection: the acquired token is sent to that endpoint. Use trusted connection
+configuration, certificate validation, and identities with only the permissions the
+application needs. Certificate validation authenticates the endpoint; it does not
+establish that its requested token resource is appropriate. Likewise, identity-provider
+authority validation does not restrict the server-selected resource. Applications
+requiring an expected-audience policy should enforce it in their token callback using
+trusted application configuration, rather than learning permitted resources from the
+server being checked.
+
+#### Credential workflows
+
 * `fedauth=ActiveDirectoryServicePrincipal` or `fedauth=ActiveDirectoryApplication` - authenticates using an Azure Active Directory application client ID and client secret or certificate. Implemented using [ClientSecretCredential or CertificateCredential](https://github.com/Azure/azure-sdk-for-go/tree/main/sdk/azidentity#authenticating-service-principals)
   * `clientcertpath=<path to certificate file>;password=<certificate password>` or
   * `password=<client secret>`
