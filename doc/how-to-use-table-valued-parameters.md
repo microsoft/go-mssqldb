@@ -97,6 +97,39 @@ type T struct {
 
 ```
 
+## Streaming rows
+
+Use `mssql.NewTVPStream` when rows come from an iterator. The iterator yields
+a struct and an error. The struct uses the same field order and tags as a
+slice-backed TVP.
+
+```go
+// source is a *sql.Rows obtained with ctx on a separate connection.
+defer source.Close()
+tvp := mssql.NewTVPStream("dbo.LocationTableType", func(yield func(LocationTableTvp, error) bool) {
+	for source.Next() {
+		var row LocationTableTvp
+		if err := source.Scan(&row.LocationName, &row.CostRate); err != nil {
+			yield(LocationTableTvp{}, err)
+			return
+		}
+		if !yield(row, nil) {
+			return
+		}
+	}
+	if err := source.Err(); err != nil {
+		yield(LocationTableTvp{}, err)
+	}
+})
+_, err := db.ExecContext(ctx, "dbo.usp_InsertProductionLocation", sql.Named("TVP", tvp))
+```
+
+The driver encodes each row during the call to `yield` and sends full packets
+while the iterator is running. An iterator that yields no rows sends an empty
+table. Return when `yield` returns false and use the statement context for any
+blocking source reads. Provide a fresh source for each execution if the
+iterator is single-use. The driver never replays a consumed iterator.
+
 ## Example
 
 [TVPType example](../tvp_example_test.go)

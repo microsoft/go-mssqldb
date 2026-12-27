@@ -149,10 +149,11 @@ type orderStruct struct {
 }
 
 type doneStruct struct {
-	Status   uint16
-	CurCmd   uint16
-	RowCount uint64
-	errors   []Error
+	Status    uint16
+	CurCmd    uint16
+	tokenType token
+	RowCount  uint64
+	errors    []Error
 }
 
 func (d doneStruct) isError() bool {
@@ -1090,6 +1091,7 @@ func processSingleResponse(ctx context.Context, sess *tdsSession, ch chan tokenS
 			}
 		case tokenDone, tokenDoneProc:
 			done := parseDone(sess.buf)
+			done.tokenType = token
 			done.errors = errs
 			if outs.msgq != nil {
 				errs = make([]Error, 0, 5)

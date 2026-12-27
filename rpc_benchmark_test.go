@@ -127,9 +127,9 @@ func BenchmarkSendRpc_SingleIntParam(b *testing.B) {
 		{hdrtype: dataStmHdrTransDescr, data: transDescrHdr{0, 1}.pack()},
 	}
 	enc := msdsn.EncodeParameters{}
-
-	for i := 0; i < b.N; i++ {
-		tdsBuf := newTdsBuffer(defaultPacketSize, discardRWC{})
+	tdsBuf := newTdsBuffer(defaultPacketSize, discardRWC{})
+	defer tdsBuf.bufClose()
+	for b.Loop() {
 		if err := sendRpc(tdsBuf, headers, sp_ExecuteSql, 0, params, false, enc); err != nil {
 			b.Fatal(err)
 		}

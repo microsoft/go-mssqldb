@@ -235,6 +235,13 @@ func (s *Stmt) makeParamExtra(val driver.Value) (res param, err error) {
 		}
 		res.Flags = fByRevValue
 	case TVP:
+		if source, ok := val.Value.(tvpStreamSource); ok {
+			res, err = val.makeStreamParam(source, s.c.sess.encoding)
+			if err != nil {
+				err = newStreamingRPCError(err)
+			}
+			return
+		}
 		err = val.check()
 		if err != nil {
 			return
