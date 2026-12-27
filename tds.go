@@ -1190,7 +1190,15 @@ func connect(ctx context.Context, c *Connector, logger ContextLogger, p msdsn.Co
 	}
 
 	var toconn *timeoutConn
+	// stopCtxWatch stops the watcher that closes the socket when ctx is done.
+	// It reports false if the watcher already ran.
+	var stopCtxWatch func() bool
 	defer func() {
+		if stopCtxWatch != nil && !stopCtxWatch() {
+			// ctx ended while we were still connecting and the socket was closed
+			// under us. Report that rather than the resulting read error.
+			res, err = nil, ctx.Err()
+		}
 		if err != nil && toconn != nil {
 			toconn.Close()
 		}
@@ -1213,6 +1221,11 @@ initiate_connection:
 	}
 
 	toconn = newTimeoutConn(conn, p.ConnTimeout)
+	// The dial and the login token loop honour ctx, but pre-login and the TLS
+	// handshake are plain blocking reads. A server that accepts the connection
+	// and never answers would block them until ConnTimeout, forever when it is
+	// not set. Close the socket when ctx is done so those reads return.
+	stopCtxWatch = context.AfterFunc(ctx, func() { _ = conn.Close() })
 	outbuf := newTdsBuffer(packetSize, toconn)
 
 	if p.Encryption == msdsn.EncryptionStrict {
@@ -1428,6 +1441,9 @@ initiate_connection:
 	}
 
 	if sess.routedServer != "" {
+		// The routed connection gets its own watcher.
+		stopCtxWatch()
+		stopCtxWatch = nil
 		toconn.Close()
 		toconn = nil // avoid double-close: if dialConnection fails after goto, the defer would see the old (closed) conn
 		// Need to handle case when routedServer is in "host\instance" format.
