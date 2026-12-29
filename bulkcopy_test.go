@@ -192,6 +192,7 @@ func testBulkcopy(t *testing.T, guidConversion bool) {
 		{"test_smallmoney", Money[decimal.Decimal]{decimal.New(-32856, -4)}, decimal.New(-32856, -4)},
 		{"test_money", Money[decimal.Decimal]{decimal.New(-21232311232355, -4)}, decimal.New(-21232311232355, -4)},
 		{"test_decimal_18_0", 1234.0001, "1234"},
+		{"test_decimal_18_2", int64(1234), "1234.00"},
 		{"test_decimal_9_2", -1234.560001, "-1234.56"},
 		{"test_decimal_20_0", 1234, "1234"},
 		{"test_decimal_20_0_2", math.MinInt64, "-9223372036854775808"},

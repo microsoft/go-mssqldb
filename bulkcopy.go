@@ -363,6 +363,30 @@ func (b *Bulk) getMetadata(ctx context.Context) (err error) {
 	return rows.Close()
 }
 
+// A bulk decimal carries an unscaled coefficient. The column supplies its scale.
+func bulkIntegerDecimal(value int64, scale uint8) (decimal.Decimal, error) {
+	d := decimal.Int64ToDecimalScale(value, 0)
+	d.SetScale(scale)
+	for scale > 0 {
+		// Multiplying a 32-bit word by at most 10^9 leaves room for the carry.
+		factor := uint64(1)
+		for i := 0; i < 9 && scale > 0; i++ {
+			factor *= 10
+			scale--
+		}
+		var carry uint64
+		for i := uint8(0); i < 4; i++ {
+			word := uint64(d.GetInteger(i))*factor + carry
+			d.SetInteger(uint32(word), i)
+			carry = word >> 32
+		}
+		if carry != 0 {
+			return decimal.Decimal{}, fmt.Errorf("decimal out of range: %d", value)
+		}
+	}
+	return d, nil
+}
+
 func (b *Bulk) makeParam(val DataValue, col columnStruct) (res param, err error) {
 	res.ti.Size = col.ti.Size
 	res.ti.TypeId = col.ti.TypeId
@@ -625,15 +649,15 @@ func (b *Bulk) makeParam(val DataValue, col columnStruct) (res param, err error)
 		var dec decimal.Decimal
 		switch v := val.(type) {
 		case int:
-			dec = decimal.Int64ToDecimalScale(int64(v), 0)
+			dec, err = bulkIntegerDecimal(int64(v), scale)
 		case int8:
-			dec = decimal.Int64ToDecimalScale(int64(v), 0)
+			dec, err = bulkIntegerDecimal(int64(v), scale)
 		case int16:
-			dec = decimal.Int64ToDecimalScale(int64(v), 0)
+			dec, err = bulkIntegerDecimal(int64(v), scale)
 		case int32:
-			dec = decimal.Int64ToDecimalScale(int64(v), 0)
+			dec, err = bulkIntegerDecimal(int64(v), scale)
 		case int64:
-			dec = decimal.Int64ToDecimalScale(int64(v), 0)
+			dec, err = bulkIntegerDecimal(v, scale)
 		case float32:
 			dec, err = decimal.Float64ToDecimalScale(float64(v), scale)
 		case float64:
