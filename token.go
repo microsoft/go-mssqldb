@@ -1064,7 +1064,7 @@ func processSingleResponse(ctx context.Context, sess *tdsSession, ch chan tokenS
 			if done.Status&doneCount != 0 {
 				sess.LogF(ctx, msdsn.LogRows, "(%d rows affected)", done.RowCount)
 
-				if (colsReceived || done.CurCmd != cmdSelect) && outs.msgq != nil {
+				if countsRows(done.CurCmd, colsReceived) && outs.msgq != nil {
 					_ = sqlexp.ReturnMessageEnqueue(ctx, outs.msgq, sqlexp.MsgRowsAffected{Count: int64(done.RowCount)})
 				}
 			}
@@ -1106,7 +1106,7 @@ func processSingleResponse(ctx context.Context, sess *tdsSession, ch chan tokenS
 			if done.Status&doneCount != 0 {
 				sess.LogF(ctx, msdsn.LogRows, "(Rows affected: %d)", done.RowCount)
 
-				if (colsReceived || done.CurCmd != cmdSelect) && outs.msgq != nil {
+				if countsRows(done.CurCmd, colsReceived) && outs.msgq != nil {
 					_ = sqlexp.ReturnMessageEnqueue(ctx, outs.msgq, sqlexp.MsgRowsAffected{Count: int64(done.RowCount)})
 				}
 
@@ -1224,7 +1224,14 @@ func startReading(sess *tdsSession, ctx context.Context, outs outputs) *tokenPro
 	}
 }
 
+// countsRows reports whether the count in a DONE token is of rows. SQL Server
+// sends a variable's assignment as a SELECT with a count but no columns.
+func countsRows(curCmd uint16, colsReceived bool) bool {
+	return colsReceived || curCmd != cmdSelect
+}
+
 func (t *tokenProcessor) iterateResponse() error {
+	colsReceived := false
 	for {
 		tok, err := t.nextToken()
 		if err == nil {
@@ -1234,16 +1241,19 @@ func (t *tokenProcessor) iterateResponse() error {
 				switch token := tok.(type) {
 				case []columnStruct:
 					t.sess.columns = token
+					colsReceived = true
 				case []interface{}:
 					t.lastRow = token
 				case doneInProcStruct:
-					if token.Status&doneCount != 0 {
+					if token.Status&doneCount != 0 && countsRows(token.CurCmd, colsReceived) {
 						t.rowCount += int64(token.RowCount)
 					}
+					colsReceived = false
 				case doneStruct:
-					if token.Status&doneCount != 0 {
+					if token.Status&doneCount != 0 && countsRows(token.CurCmd, colsReceived) {
 						t.rowCount += int64(token.RowCount)
 					}
+					colsReceived = false
 					if token.isError() && t.firstError == nil {
 						t.firstError = token.getError()
 					}

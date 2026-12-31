@@ -6,6 +6,7 @@ import (
 	"io"
 	"testing"
 
+	"github.com/golang-sql/sqlexp"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -211,5 +212,97 @@ func TestReadCancelConfirmation_ErrorTokenIsUnavailable(t *testing.T) {
 	}
 	if tokErr != io.EOF {
 		t.Fatalf("expected io.EOF, got %v", tokErr)
+	}
+}
+
+// RowsAffected and the message queue each read a response's row counts, and
+// must agree on them.
+func TestResponseRowCount(t *testing.T) {
+	t.Parallel()
+	const (
+		cmdSelectInto = 0xc2
+		cmdUpdate     = 0xc5
+	)
+	tests := []struct {
+		name   string
+		stream []byte
+		want   int64
+	}{
+		{
+			name: "assignment before an update in a batch",
+			stream: concat(
+				doneCountToken(tokenDone, doneMore, cmdSelect, 1),
+				doneCountToken(tokenDone, doneFinal, cmdUpdate, 1),
+			),
+			want: 1,
+		},
+		{
+			name: "assignment before an update in a procedure",
+			stream: concat(
+				doneCountToken(tokenDoneInProc, doneMore, cmdSelect, 1),
+				doneCountToken(tokenDoneInProc, doneMore, cmdUpdate, 1),
+				doneToken(tokenDoneProc, doneFinal),
+			),
+			want: 1,
+		},
+		{
+			name: "assignment after a select in a batch",
+			stream: concat(
+				colMetadataInt4(), rowInt4(1), rowInt4(2),
+				doneCountToken(tokenDone, doneMore, cmdSelect, 2),
+				doneCountToken(tokenDone, doneFinal, cmdSelect, 1),
+			),
+			want: 2,
+		},
+		{
+			name: "assignment after a select in a procedure",
+			stream: concat(
+				colMetadataInt4(), rowInt4(1), rowInt4(2),
+				doneCountToken(tokenDoneInProc, doneMore, cmdSelect, 2),
+				doneCountToken(tokenDoneInProc, doneMore, cmdSelect, 1),
+				doneToken(tokenDoneProc, doneFinal),
+			),
+			want: 2,
+		},
+		{
+			name:   "select into",
+			stream: doneCountToken(tokenDone, doneFinal, cmdSelectInto, 3),
+			want:   3,
+		},
+		{
+			name: "two updates",
+			stream: concat(
+				doneCountToken(tokenDone, doneMore, cmdUpdate, 3),
+				doneCountToken(tokenDone, doneFinal, cmdUpdate, 2),
+			),
+			want: 5,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			packets, ok := frameReplyPackets(tt.stream, 0)
+			assert.True(t, ok)
+
+			tp := startReading(newFuzzSession(packets), ctx, outputs{})
+			assert.NoError(t, tp.iterateResponse())
+			assert.Equal(t, tt.want, tp.rowCount, "RowsAffected")
+
+			msgq := &sqlexp.ReturnMessage{}
+			sqlexp.ReturnMessageInit(msgq)
+			tp = startReading(newFuzzSession(packets), ctx, outputs{msgq: msgq})
+			assert.NoError(t, tp.iterateResponse())
+			_ = sqlexp.ReturnMessageEnqueue(ctx, msgq, msgSentinel{})
+			var queued int64
+			for done := false; !done; {
+				switch m := msgq.Message(ctx).(type) {
+				case sqlexp.MsgRowsAffected:
+					queued += m.Count
+				case msgSentinel:
+					done = true
+				}
+			}
+			assert.Equal(t, tt.want, queued, "message queue")
+		})
 	}
 }
