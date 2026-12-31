@@ -213,3 +213,83 @@ func TestReadCancelConfirmation_ErrorTokenIsUnavailable(t *testing.T) {
 		t.Fatalf("expected io.EOF, got %v", tokErr)
 	}
 }
+
+func TestIterateResponse_RowCount(t *testing.T) {
+	t.Parallel()
+	const (
+		cmdSelectInto = 0xc2
+		cmdUpdate     = 0xc5
+		cmdExecute    = 0xe0
+	)
+	cols := []columnStruct{{ColName: "n"}}
+	row := []interface{}{int64(1)}
+	tests := []struct {
+		name   string
+		tokens []tokenStruct
+		want   int64
+	}{
+		{
+			name: "assignment before an update in a batch",
+			tokens: []tokenStruct{
+				doneStruct{Status: doneMore | doneCount, CurCmd: cmdSelect, RowCount: 1},
+				doneStruct{Status: doneCount, CurCmd: cmdUpdate, RowCount: 1},
+			},
+			want: 1,
+		},
+		{
+			name: "assignment before an update in sp_executesql",
+			tokens: []tokenStruct{
+				doneInProcStruct{Status: doneMore | doneCount, CurCmd: cmdSelect, RowCount: 1},
+				doneInProcStruct{Status: doneMore | doneCount, CurCmd: cmdUpdate, RowCount: 1},
+				doneStruct{CurCmd: cmdExecute},
+			},
+			want: 1,
+		},
+		{
+			name: "assignment after a select in a batch",
+			tokens: []tokenStruct{
+				cols, row, row,
+				doneStruct{Status: doneMore | doneCount, CurCmd: cmdSelect, RowCount: 2},
+				doneStruct{Status: doneCount, CurCmd: cmdSelect, RowCount: 1},
+			},
+			want: 2,
+		},
+		{
+			name: "assignment after a select in sp_executesql",
+			tokens: []tokenStruct{
+				cols, row, row,
+				doneInProcStruct{Status: doneMore | doneCount, CurCmd: cmdSelect, RowCount: 2},
+				doneInProcStruct{Status: doneMore | doneCount, CurCmd: cmdSelect, RowCount: 1},
+				doneStruct{CurCmd: cmdExecute},
+			},
+			want: 2,
+		},
+		{
+			name: "select into",
+			tokens: []tokenStruct{
+				doneStruct{Status: doneCount, CurCmd: cmdSelectInto, RowCount: 3},
+			},
+			want: 3,
+		},
+		{
+			name: "two updates",
+			tokens: []tokenStruct{
+				doneStruct{Status: doneMore | doneCount, CurCmd: cmdUpdate, RowCount: 3},
+				doneStruct{Status: doneCount, CurCmd: cmdUpdate, RowCount: 2},
+			},
+			want: 5,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokChan := make(chan tokenStruct, len(tt.tokens))
+			for _, tok := range tt.tokens {
+				tokChan <- tok
+			}
+			close(tokChan)
+			tp := &tokenProcessor{tokChan: tokChan, ctx: context.Background(), sess: &tdsSession{}}
+			assert.NoError(t, tp.iterateResponse())
+			assert.Equal(t, tt.want, tp.rowCount)
+		})
+	}
+}

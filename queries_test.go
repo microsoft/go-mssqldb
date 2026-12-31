@@ -955,6 +955,59 @@ func TestAffectedRows(t *testing.T) {
 	}
 }
 
+// Assigning a variable reports a count, but changes no row.
+func TestAffectedRowsWithVariables(t *testing.T) {
+	conn, logger := open(t)
+	defer conn.Close()
+	defer logger.StopLogging()
+
+	tx, err := conn.Begin()
+	if err != nil {
+		t.Fatal("Begin tran failed", err)
+	}
+	defer tx.Rollback()
+
+	if _, err = tx.Exec("create table #vars (id int, n int); insert into #vars values (1, 1), (2, 2), (3, 3)"); err != nil {
+		t.Fatal("create table failed", err)
+	}
+
+	tests := []struct {
+		name  string
+		query string
+		want  int64
+	}{
+		{"declare", "declare @x int = 1", 0},
+		{"set", "declare @x int; set @x = 1", 0},
+		{"select into a variable", "declare @x int; select @x = n from #vars", 0},
+		{"declare then update", "declare @x int = 5; update #vars set n = @x where id = 1", 1},
+		{"two declares then update", "declare @x int = 5; declare @y int = 1; update #vars set n = @x where id = @y", 1},
+		{"update then select into a variable", "declare @x int; update #vars set n = 5 where id < 3; select @x = n from #vars", 2},
+		{"update that assigns a variable", "declare @x int; update #vars set @x = n = 5 where id = 1", 1},
+		{"update with output", "declare @x int = 5; update #vars set n = @x output inserted.id where id < 3", 2},
+		{"select into a table", "select * into #copy from #vars; drop table #copy", 3},
+		{"select", "declare @x int = 1; select id from #vars where id > @x", 2},
+	}
+	for _, tt := range tests {
+		// Without a parameter the query is sent as a batch, and with one
+		// through sp_executesql.
+		for path, args := range map[string][]interface{}{"batch": nil, "sp_executesql": {1}} {
+			t.Run(tt.name+"/"+path, func(t *testing.T) {
+				res, err := tx.Exec(tt.query, args...)
+				if err != nil {
+					t.Fatal("exec failed", err)
+				}
+				got, err := res.RowsAffected()
+				if err != nil {
+					t.Fatal("rows affected failed", err)
+				}
+				if got != tt.want {
+					t.Errorf("Expected %d rows affected, got %d", tt.want, got)
+				}
+			})
+		}
+	}
+}
+
 func queryParamRoundTrip(db *sql.DB, param interface{}, dest interface{}) {
 	err := db.QueryRow("select @p1", param).Scan(dest)
 	if err != nil {
